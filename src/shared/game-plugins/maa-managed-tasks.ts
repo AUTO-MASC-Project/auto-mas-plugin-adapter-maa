@@ -65,6 +65,10 @@ const taskSpecs: TaskSpec[] = [
   ] },
 ]
 
+export function managedMaaTaskLabel(key: string) {
+  return taskSpecs.find(task => task.key === key)?.label
+}
+
 function object(value: unknown): Input | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Input : undefined
 }

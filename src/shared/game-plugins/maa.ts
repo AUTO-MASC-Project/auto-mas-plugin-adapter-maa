@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
+import { parseMaaTaskLog } from '../../task-progress.ts'
 import type { AdapterSpec } from '@auto-mas/plugin-sdk/server/adapters'
 import { runProcess, type Account, type Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -245,8 +246,9 @@ async function runMaa(script: Script, options: RunOptions) {
   }
 }
 
-export const maa: AdapterSpec = {
+export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog } = {
   id: 'maa', title: '明日方舟 · maa-cli', group: '游戏专项',
+  parseTaskLog: parseMaaTaskLog,
   description: '使用 maa-cli 和 MaaCore 执行账号的任务配置。',
   hostedScriptFields: ['command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
