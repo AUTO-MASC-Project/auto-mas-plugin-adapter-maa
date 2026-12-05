@@ -15,6 +15,8 @@ import { profileOption, profilesIn } from './profile-options.ts'
 import { applyMaaOverrides } from './maa-task-settings.ts'
 import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
+import { nativeProgram, runNative, validateNative } from '../../native-maa.ts'
+
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
 const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
 const coreLibrary = process.platform === 'win32' ? 'MaaCore.dll' : process.platform === 'darwin' ? 'libMaaCore.dylib' : 'libMaaCore.so'
@@ -80,6 +82,7 @@ async function commandPath(value: string) {
 }
 
 export async function maaProfiles(input: Input) {
+  if (input.mode === 'native') return null
   const reader = maaConfigReader({}, maaInstallation(input))
   const root = await reader.root().catch(() => undefined)
   return root ? profilesIn(join(root, 'profiles'), fileExtensions) : []
@@ -165,6 +168,7 @@ async function readLegacyTask(root: string, name: string, account: Input, reader
 }
 
 async function maaAccountTags(config: Input, account: Input) {
+  if (config.mode === 'native') return [{ text: 'MAA 原生', tone: 'info' as const }]
   const name = account.taskSettings === undefined && legacyTaskName(config, account)
   if (!name) return maaTaskTags(compileManagedMaaTasks(account.taskSettings, record(account.taskBase)))
 
@@ -238,10 +242,12 @@ async function resolveMaaRun(script: Script, signal?: AbortSignal) {
 }
 
 export async function validateMaaRun(script: Script, signal?: AbortSignal) {
+  if (record(script.adapterConfig)?.mode === 'native') { await validateNative(script); return }
   await resolveMaaRun(script, signal)
 }
 
 async function runMaa(script: Script, options: RunOptions) {
+  if (record(script.adapterConfig)?.mode === 'native') return runNative(script, options)
   const { loginAccount, task, ...run } = await resolveMaaRun(script, options.signal)
   // maa-cli emits task progress at Info, above its default Warn filter.
   const launch = { ...script, ...run, env: { ...script.env, ...run.env, MAA_LOG: 'info' } }
@@ -261,17 +267,19 @@ async function runMaa(script: Script, options: RunOptions) {
 }
 
 export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountTags: typeof maaAccountTags } = {
-  id: 'maa', title: '明日方舟 · maa-cli', group: '游戏专项',
+  id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
   parseTaskLog: parseMaaTaskLog,
   accountTags: maaAccountTags,
-  description: '使用 maa-cli 和 MaaCore 执行账号的任务配置。',
-  hostedScriptFields: ['command', 'configRoot', 'dataRoot', 'profile'],
+  description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
+  hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
   scriptFields: [
-    { key: 'command', label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath' },
-    { key: 'configRoot', label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true },
-    { key: 'dataRoot', label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, hint: '使用包含 lib 和 resource 的目录，独立保存运行状态和缓存。' },
-    { key: 'profile', label: '设备配置名（可选）' },
+    { key: 'mode', label: '执行模式', kind: 'select', default: 'cli', options: [{ value: 'cli', label: 'maa-cli' }, { value: 'native', label: 'MAA.exe（原生窗口）' }] },
+    { key: 'guiCommand', label: '图形版 MAA.exe', kind: 'hostpath', visibleWhen: { key: 'mode', equals: 'native' }, hint: '保存托管后，在账号编辑页点击「用 MAA 编辑」。' },
+    { key: 'command', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath' },
+    { key: 'configRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true },
+    { key: 'dataRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, hint: '使用包含 lib 和 resource 的目录，独立保存运行状态和缓存。' },
+    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）' },
   ],
   accountFields: [
     { key: 'loginAccount', label: '登录账号', hint: '填写已登录账号的唯一识别值或尾号，运行时自动切换。' },
@@ -279,6 +287,12 @@ export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountT
     { key: 'taskSettings', label: 'MAA 任务配置', kind: 'maa-task-settings' },
   ],
   prepare: async (input, previous) => {
+    const mode = input.mode ?? previous?.mode ?? 'cli'
+    if (mode === 'native') {
+      const guiCommand = await nativeProgram(input.guiCommand || previous?.guiCommand)
+      return { ...previous, mode, guiCommand, installRoot: dirname(guiCommand) }
+    }
+    if (mode !== 'cli') throw new Error('无效的 MAA 执行模式')
     const rawCommand = optionalText(input, 'command')
     const command = rawCommand ? await existingPath(rawCommand, 'maa-cli 可执行文件') : ''
     if (command) {
@@ -291,10 +305,11 @@ export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountT
     const dataRoot = rawDataRoot ? await existingPath(rawDataRoot, 'MaaCore 数据目录', true) : ''
     const profile = optionalText(input, 'profile')
     if (profile) configName(profile, '设备配置')
-    return { command, configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}), installRoot: dataRoot || configRoot || (isAbsolute(command) ? dirname(command) : undefined) }
+    return { ...(previous?.guiCommand ? { guiCommand: previous.guiCommand } : {}), mode, command, configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}), installRoot: dataRoot || configRoot || (isAbsolute(command) ? dirname(command) : undefined) }
   },
   validateRun: validateMaaRun,
   async prepareAccount(script, input, previous = {}) {
+    if (record(script.adapterConfig)?.mode === 'native') return { ...previous }
     const { task, taskOverrides, taskBase, taskSettings } = previous
     const settings = input.taskSettings ?? taskSettings
     if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }

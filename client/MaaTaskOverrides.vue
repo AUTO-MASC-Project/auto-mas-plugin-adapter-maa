@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ElAlert, ElInput, ElInputNumber, ElOption, ElSelect, ElSwitch } from 'element-plus'
 import { computed, ref, watch } from 'vue'
-import { errorMessage, query, type FieldValue, type Option } from '@auto-mas/plugin-sdk/web/api'
+import { act, errorMessage, query, type FieldValue, type Option } from '@auto-mas/plugin-sdk/web/api'
 
 type TaskField = { key: string; label: string; kind: 'boolean' | 'number' | 'text' | 'select'; value: FieldValue; min?: number; max?: number; options?: Option[] }
 type Task = { key: string; label: string; fields: TaskField[]; note?: string }
-type TaskSettings = { tasks: Task[]; legacy?: boolean; stageServer?: string }
+type TaskSettings = { native?: boolean; configured?: boolean; canOpen?: boolean; tasks: Task[]; legacy?: boolean; stageServer?: string }
 type Settings = Record<string, Record<string, FieldValue>>
 
 const props = defineProps<{ scriptId: string; accountId?: string; businessOnly?: boolean; modelValue?: string }>()
@@ -89,6 +89,19 @@ watch(() => [props.scriptId, props.accountId, props.businessOnly] as const, asyn
   }
 }, { immediate: true })
 
+const opening = ref(false)
+const notice = ref('')
+async function openMaa(seed: 'installed' | 'blank') {
+  if (opening.value || !props.accountId) return
+  opening.value = true
+  notice.value = error.value = ''
+  try {
+    const result = await act('maa.native.open', { scriptId: props.scriptId, accountId: props.accountId, seed }) as { message: string }
+    notice.value = result.message
+  } catch (cause) { error.value = errorMessage(cause) }
+  finally { opening.value = false }
+}
+
 function fieldValue(task: Task, field: TaskField) {
   const values = draft.value?.[task.key]
   return values && Object.hasOwn(values, field.key) ? values[field.key] : field.value
@@ -107,7 +120,17 @@ function updateField(task: Task, field: TaskField, value: unknown) {
 
 <template>
   <section class="maa-settings" role="region" aria-label="MAA 任务设置" :aria-busy="loading">
-    <p class="maa-settings-hint">改动只应用到此账号的运行。</p>
+    <template v-if="settings?.native">
+      <p v-if="!accountId">先保存账号，再打开 MAA 配置。</p>
+      <template v-else-if="settings.canOpen">
+        <button type="button" :disabled="opening" @click="openMaa('blank')">{{ settings.configured ? '用 MAA 编辑' : '用 MAA 编辑（新建空白配置）' }}</button>
+        <button v-if="!settings.configured" type="button" :disabled="opening" @click="openMaa('installed')">从安装目录配置开始</button>
+        <small>在后端 Windows 桌面编辑。退出 MAA 后，下次托管使用此账号的配置。</small>
+      </template>
+      <p v-else>原生配置由托管管理员维护。</p>
+      <p v-if="notice" role="status">{{ notice }}</p>
+    </template>
+    <p v-else class="maa-settings-hint">改动只应用到此账号的运行。</p>
     <p v-if="settings?.legacy" class="maa-settings-hint">此账号沿用旧版设置。编辑并保存后将使用可视化任务设置。</p>
     <ElAlert v-if="error || draft === null" type="error" :title="error || '无法编辑已保存的 MAA 任务设置。'" :closable="false" show-icon />
     <p v-else-if="loading" class="maa-settings-hint" role="status">正在读取任务设置…</p>

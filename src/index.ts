@@ -4,6 +4,9 @@ import { maa, maaProfiles, maaTaskSettings } from './shared/game-plugins/maa.ts'
 import { scopedProfileOptions } from './shared/game-plugins/profile-options.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
+import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
+import { hasNativeConfig, openNativeAccount, nativeProgram } from './native-maa.ts'
+import { dirname } from 'node:path'
 import { createStageOptions } from './stage-options.ts'
 
 export default function createFeature() {
@@ -26,6 +29,10 @@ export default function createFeature() {
         const canRead = () => isCurrent?.() !== false && (managesWorkspace() || (!!account && access?.allows(actor, edit)))
         if (!canRead()) throw new Error('无法读取此账号的任务设置')
         try {
+          if (script.adapterConfig?.mode === 'native') {
+            return { native: true, tasks: [], canOpen: actor?.role === 'admin' && !input.businessOnly,
+              configured: !!account && await hasNativeConfig(script, account.id) }
+          }
           const settings = await maaTaskSettings(script, account)
           if (!canRead()) throw new Error('托管授权已变更')
           return !managesWorkspace() || input.businessOnly === true ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
@@ -33,7 +40,19 @@ export default function createFeature() {
           if (managesWorkspace()) throw error
           throw new Error('无法读取此账号的任务设置')
         }
-      }, 'maa.stage.options': input => stageOptions(input.server) }, {}, {
+      }, 'maa.stage.options': input => stageOptions(input.server) }, { 'maa.native.open': async (input, actor, isCurrent) => {
+        if (actor?.role !== 'admin') throw new Error('请使用管理员账号打开后端桌面窗口')
+        const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const account = typeof input.accountId === 'string' && scripts.getAccount(input.accountId)
+        if (!script || script.adapter !== 'maa' || script.adapterConfig?.mode !== 'native' || !account || account.scriptId !== script.id) throw new Error('请选择原生模式托管下的已保存账号')
+        const command = await nativeProgram(script.adapterConfig.guiCommand)
+        if (isCurrent?.() === false) throw new Error('授权已变更')
+        const runner = scope.get('mas.runner') as Runner
+        const release = runner.claimInstallation(dirname(command))
+        try { await openNativeAccount(script, account.id, input.seed, release) }
+        catch (error) { release(); throw error }
+        return { message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
+      } }, {
         queries: { 'maa.stage.options': {}, 'maa.task.settings': input => {
           if (typeof input.scriptId !== 'string' || !/^[\w-]+$/u.test(input.scriptId)) return
           if (input.accountId === undefined || input.businessOnly !== true) return { capability: 'workspace.manage' as const, scriptId: input.scriptId }
