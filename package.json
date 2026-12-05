@@ -41,17 +41,18 @@
     "hostDependencies": {
       "@maaxyz/maa-node": "5.16.1",
       "cordis": "4.0.0-rc.13",
-      "jsonc-parser": "3.3.1",
-      "schemastery": "3.18.0",
-      "@auto-mas/plugin-sdk": "0.1.1",
-      "yaml": "2.8.2"
+      "jsonc-parser": "~3.3.1",
+      "schemastery": "~3.18.0",
+      "@auto-mas/plugin-sdk": "~0.1.1",
+      "yaml": "~2.8.2"
     },
     "optionalHostDependencies": [
       "@maaxyz/maa-node"
     ]
   },
   "peerDependencies": {
-    "@auto-mas/plugin-sdk": "~0.1.1"
+    "@auto-mas/plugin-sdk": "~0.1.1",
+    "@auto-mas/runtime": "^0.11.1"
   },
   "optionalDependencies": {
     "@maaxyz/maa-node": "5.16.1"
@@ -75,5 +76,10 @@
     "vite": "8.3.8",
     "vue": "3.5.46",
     "yaml": "2.8.2"
+  },
+  "peerDependenciesMeta": {
+    "@auto-mas/runtime": {
+      "optional": true
+    }
   }
 }

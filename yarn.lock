@@ -24,8 +24,12 @@ __metadata:
     yaml: "npm:2.8.2"
   peerDependencies:
     "@auto-mas/plugin-sdk": ~0.1.1
+    "@auto-mas/runtime": ^0.11.1
   dependenciesMeta:
     "@maaxyz/maa-node":
+      optional: true
+  peerDependenciesMeta:
+    "@auto-mas/runtime":
       optional: true
   languageName: unknown
   linkType: soft
