@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join } from 'node:pa
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
 import { parseMaaTaskLog } from '../../task-progress.ts'
+import type { NativeProfileRoot } from '../../native-profiles.ts'
 import type { AdapterSpec } from '@auto-mas/plugin-sdk/server/adapters'
 import { runProcess, type Account, type Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -241,13 +242,13 @@ async function resolveMaaRun(script: Script, signal?: AbortSignal) {
   return { command, args: launch.args, cwd, env, loginAccount, task: loginAccount ? withLoginSelector(task, loginAccount) : task }
 }
 
-export async function validateMaaRun(script: Script, signal?: AbortSignal) {
-  if (record(script.adapterConfig)?.mode === 'native') { await validateNative(script); return }
+async function validateMaaRun(profileRoot: NativeProfileRoot, script: Script, signal?: AbortSignal) {
+  if (record(script.adapterConfig)?.mode === 'native') { await validateNative(profileRoot, script); return }
   await resolveMaaRun(script, signal)
 }
 
-async function runMaa(script: Script, options: RunOptions) {
-  if (record(script.adapterConfig)?.mode === 'native') return runNative(script, options)
+async function runMaa(profileRoot: NativeProfileRoot, script: Script, options: RunOptions) {
+  if (record(script.adapterConfig)?.mode === 'native') return runNative(profileRoot, script, options)
   const { loginAccount, task, ...run } = await resolveMaaRun(script, options.signal)
   // maa-cli emits task progress at Info, above its default Warn filter.
   const launch = { ...script, ...run, env: { ...script.env, ...run.env, MAA_LOG: 'info' } }
@@ -266,7 +267,7 @@ async function runMaa(script: Script, options: RunOptions) {
   }
 }
 
-export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountTags: typeof maaAccountTags } = {
+const spec: Omit<AdapterSpec, 'run'> = {
   id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
   parseTaskLog: parseMaaTaskLog,
   accountTags: maaAccountTags,
@@ -307,7 +308,6 @@ export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountT
     if (profile) configName(profile, '设备配置')
     return { ...(previous?.guiCommand ? { guiCommand: previous.guiCommand } : {}), mode, command, configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}), installRoot: dataRoot || configRoot || (isAbsolute(command) ? dirname(command) : undefined) }
   },
-  validateRun: validateMaaRun,
   async prepareAccount(script, input, previous = {}) {
     if (record(script.adapterConfig)?.mode === 'native') return { ...previous }
     const { task, taskOverrides, taskBase, taskSettings } = previous
@@ -318,5 +318,11 @@ export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountT
     compileManagedMaaTasks(normalized, base)
     return { ...input, taskSettings: normalized, ...(base ? { taskBase: base } : {}) }
   },
-  run: runMaa,
+}
+
+export function createMaa(profileRoot: NativeProfileRoot): AdapterSpec {
+  return { ...spec,
+    validateRun: (script, signal) => validateMaaRun(profileRoot, script, signal),
+    run: (script, options) => runMaa(profileRoot, script, options),
+  }
 }

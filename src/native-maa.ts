@@ -1,8 +1,7 @@
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyTree, exists, type NativeProfileRoot } from './native-profiles.ts'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -19,33 +18,8 @@ export async function nativeProgram(value: unknown) {
   return path
 }
 
-function profileRoot(script: Script, accountId?: unknown) {
-  if (typeof accountId !== 'string' || !accountId) throw new Error('请先保存账号，并选择该账号执行原生 MAA')
-  const key = createHash('sha256').update(JSON.stringify([script.id, accountId])).digest('hex')
-  const tempRoots = [tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]
-    .filter((path): path is string => !!path).map(path => resolve(path).toLowerCase() + sep)
-  const locations = [join(process.env.LOCALAPPDATA || homedir(), 'AUTO-MASC'), join(homedir(), '.cordis-mas')]
-  for (const location of locations) {
-    const root = resolve(location, 'maa-native', key)
-    if (!tempRoots.some(temp => (root.toLowerCase() + sep).startsWith(temp))) return root
-  }
-  throw new Error('MAA 不能从临时目录启动，请将 Windows 用户数据目录设置在临时目录以外')
-}
-
-async function exists(path: string) {
-  return lstat(path).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error })
-}
-
-export function hasNativeWorkspace(script: Script, accountId: string) {
-  return exists(join(profileRoot(script, accountId), 'editor'))
-}
-
-async function copyTree(from: string, to: string) {
-  await cp(from, to, { recursive: true, mode: constants.COPYFILE_FICLONE, preserveTimestamps: true,
-    filter: async path => {
-      if ((await lstat(path)).isSymbolicLink()) throw new Error('MAA 工作副本不支持符号链接或目录联接：' + basename(path))
-      return true
-    } })
+export async function hasNativeWorkspace(profileRoot: NativeProfileRoot, script: Script, accountId: string) {
+  return exists(join(await profileRoot(script.id, accountId), 'editor'))
 }
 
 async function copyProgram(command: string, target: string) {
@@ -157,10 +131,9 @@ async function restoreEditorConfig(root: string, editor: string) {
   } finally { await discard(root, trash) }
 }
 
-export async function openNativeAccount(script: Script, accountId: string, seed: unknown, release: () => void, isCurrent?: () => boolean) {
+export async function openNativeAccount(profileRoot: NativeProfileRoot, script: Script, accountId: string, seed: unknown, release: () => void, isCurrent?: () => boolean) {
   const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
-  const root = profileRoot(script, accountId)
-  await mkdir(root, { recursive: true })
+  const root = await profileRoot(script.id, accountId)
   const editor = join(root, 'editor'), exe = join(editor, 'MAA.exe')
   await assertWindowsProgramIdle(exe, AbortSignal.timeout(10000))
   if (!await exists(editor)) {
@@ -192,16 +165,16 @@ export async function openNativeAccount(script: Script, accountId: string, seed:
   child.unref()
 }
 
-export async function validateNative(script: Script) {
+export async function validateNative(profileRoot: NativeProfileRoot, script: Script) {
   const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
-  const root = profileRoot(script, script.accountId)
+  const root = await profileRoot(script.id, script.accountId)
   const editor = join(root, 'editor')
   if (!await exists(join(editor, 'config', 'gui.new.json')) && !await exists(join(root, 'saved-config', 'gui.new.json'))) throw new Error('请先在该账号点击「用 MAA 编辑」，保存任务并退出窗口')
   return { command, root, editor }
 }
 
-export async function runNative(script: Script, options: RunOptions) {
-  const { command, root, editor } = await validateNative(script)
+export async function runNative(profileRoot: NativeProfileRoot, script: Script, options: RunOptions) {
+  const { command, root, editor } = await validateNative(profileRoot, script)
   await assertWindowsProgramIdle(join(editor, 'MAA.exe'), options.signal)
   await restoreEditorConfig(root, editor)
   await refreshEditor(command, root, editor)
