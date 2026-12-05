@@ -17,22 +17,30 @@ export default function createFeature() {
         const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
         if (!script || script.adapter !== maa.id) throw new Error('未找到对应的 MAA 托管')
         const account = typeof input.accountId === 'string' ? scripts.getAccount(input.accountId) : undefined
-        if (input.accountId && account?.scriptId !== script.id) throw new Error('账号不属于该托管')
-        const delegated = actor?.role === 'user'
+        if (input.accountId !== undefined && (!account || account.scriptId !== script.id)) throw new Error('账号不属于该托管')
         const access = scope.get('mas.access') as AccessService | undefined
-        const canRead = () => !delegated || (!!account && isCurrent?.() !== false && access?.allows(actor, { scriptId: script.id }))
+        const target = { scriptId: script.id, ...(account ? { accountId: account.id } : {}) }
+        const workspace = { ...target, capability: 'workspace.manage' as const }
+        const edit = { ...target, capability: 'accounts.edit' as const }
+        const managesWorkspace = () => actor?.role !== 'user' || (!!access && 'accountLevel' in access && access.allows(actor, workspace))
+        const canRead = () => isCurrent?.() !== false && (managesWorkspace() || (!!account && access?.allows(actor, edit)))
         if (!canRead()) throw new Error('无法读取此账号的任务设置')
         try {
           const settings = await maaTaskSettings(script, account)
           if (!canRead()) throw new Error('托管授权已变更')
-          return delegated || input.businessOnly === true ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
+          return !managesWorkspace() || input.businessOnly === true ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
         } catch (error) {
-          if (!delegated) throw error
+          if (managesWorkspace()) throw error
           throw new Error('无法读取此账号的任务设置')
         }
       }, 'maa.stage.options': input => stageOptions(input.server) }, {}, {
-        queries: { 'maa.stage.options': {}, 'maa.task.settings': input => typeof input.scriptId === 'string' && /^[\w-]+$/u.test(input.scriptId)
-          ? { scriptId: input.scriptId } : undefined },
+        queries: { 'maa.stage.options': {}, 'maa.task.settings': input => {
+          if (typeof input.scriptId !== 'string' || !/^[\w-]+$/u.test(input.scriptId)) return
+          if (input.accountId === undefined || input.businessOnly !== true) return { capability: 'workspace.manage' as const, scriptId: input.scriptId }
+          if (typeof input.accountId === 'string' && /^[\w-]+$/u.test(input.accountId)) {
+            return { capability: 'accounts.edit' as const, scriptId: input.scriptId, accountId: input.accountId }
+          }
+        } },
       })
     })
   } })
