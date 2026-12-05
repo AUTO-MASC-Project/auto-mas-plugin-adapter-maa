@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { copyTree, exists, type NativeProfileRoot } from './native-profiles.ts'
+import { copyTree, exists } from './native-copy.ts'
+import { migratedInstallationStamp, type NativeProfileRoot } from './native-profiles.ts'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -113,8 +114,10 @@ async function installationStamp(command: string) {
 async function refreshEditor(command: string, root: string, editor: string) {
   const stamp = await installationStamp(command)
   const marker = join(root, 'installation.json')
-  if (await exists(marker) && await readFile(marker, 'utf8') === stamp) return
-  await copyProgram(command, editor)
+  const existing = await exists(marker)
+  const previous = existing ? await readFile(marker, 'utf8') : await migratedInstallationStamp(editor)
+  if (previous === stamp && existing) return
+  if (previous !== stamp) await copyProgram(command, editor)
   await writeFile(marker, stamp)
 }
 
