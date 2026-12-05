@@ -180,7 +180,9 @@ export async function maaTaskSettings(script: Script, selected?: Account) {
   const account = record(selected?.accountConfig) ?? {}
   const settings = account.taskSettings
   const base = settings === undefined ? await legacyTaskForEditor(script, account) : record(account.taskBase)
-  return { ...describeManagedMaaTasks(settings, base), ...(base && settings === undefined ? { legacy: true } : {}) }
+  const description = describeManagedMaaTasks(settings, base)
+  const client = description.tasks.find(task => task.key === 'StartUp')?.fields.find(field => field.key === 'client_type')
+  return { ...description, stageServer: client?.value ?? record(base)?.client_type ?? 'Official', ...(base && settings === undefined ? { legacy: true } : {}) }
 }
 
 async function resolveMaaRun(script: Script, signal?: AbortSignal) {

@@ -4,6 +4,7 @@ import { maa, maaProfiles, maaTaskSettings } from './shared/game-plugins/maa.ts'
 import { scopedProfileOptions } from './shared/game-plugins/profile-options.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
+import { createStageOptions } from './stage-options.ts'
 
 export default function createFeature() {
   return adapterFeature(maa, { icon: new URL('./assets/maa.png', import.meta.url), apply(ctx) {
@@ -11,6 +12,7 @@ export default function createFeature() {
     ctx.inject(['mas.ui', 'mas.scripts'], scope => {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
+      const stageOptions = createStageOptions()
       ui.scope(scope, undefined, { 'maa.task.settings': async (input, actor, isCurrent) => {
         const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
         if (!script || script.adapter !== maa.id) throw new Error('未找到对应的 MAA 托管')
@@ -28,8 +30,8 @@ export default function createFeature() {
           if (!delegated) throw error
           throw new Error('无法读取此账号的任务设置')
         }
-      } }, {}, {
-        queries: { 'maa.task.settings': input => typeof input.scriptId === 'string' && /^[\w-]+$/u.test(input.scriptId)
+      }, 'maa.stage.options': input => stageOptions(input.server) }, {}, {
+        queries: { 'maa.stage.options': {}, 'maa.task.settings': input => typeof input.scriptId === 'string' && /^[\w-]+$/u.test(input.scriptId)
           ? { scriptId: input.scriptId } : undefined },
       })
     })
