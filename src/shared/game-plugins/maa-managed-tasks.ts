@@ -69,6 +69,41 @@ export function managedMaaTaskLabel(key: string) {
   return taskSpecs.find(task => task.key === key)?.label
 }
 
+export function maaTaskTags(document: Input) {
+  const tasks = entries(document).map(object).filter(task => task !== undefined)
+  const tags: { text: string; tone: 'primary' | 'info' | 'success' }[] = []
+  const hasVariants = (task: Input) => Array.isArray(task.variants) && task.variants.length > 0
+  const active = (key: TaskKey) => tasks.filter(task => task.type === key && (object(task.params)?.enable !== false || hasVariants(task)))
+  const dynamic = (task: Input) => task.condition !== undefined || hasVariants(task)
+    || task.params !== undefined && !object(task.params)
+  const [startup] = active('StartUp')
+  const server = client.options?.find(option => option.value === (document.client_type ?? (startup && !dynamic(startup) ? object(startup.params)?.client_type : undefined)))
+  if (server) tags.push({ text: server.label, tone: 'primary' })
+
+  const fights = active('Fight')
+  const stages = new Set(fights.map(task => {
+    const stage = object(task.params)?.stage
+    if (dynamic(task) || stage !== undefined && !valid(stageField, stage)) return '按任务配置'
+    return typeof stage === 'string' && stage.trim() ? stage.trim() : '当前或上次关卡'
+  }))
+  tags.push({ text: stages.size ? `关卡：${[...stages].join('、')}` : '作战：关闭', tone: stages.size ? 'primary' : 'info' })
+
+  const modes = new Set(active('Infrast').map(task => {
+    if (dynamic(task)) return '按任务配置'
+    switch (object(task.params)?.mode ?? 0) {
+      case 0: return '普通换班'
+      case 10000: return '自定义排班'
+      case 20000: return '一键轮换'
+      default: return '按任务配置'
+    }
+  }))
+  tags.push({ text: `基建：${modes.size ? [...modes].join('、') : '关闭'}`, tone: modes.size ? 'success' : 'info' })
+  for (const spec of taskSpecs.filter(spec => ['Recruit', 'Mall', 'Award'].includes(spec.key))) {
+    if (active(spec.key).some(task => !dynamic(task))) tags.push({ text: spec.label, tone: 'success' })
+  }
+  return tags
+}
+
 function object(value: unknown): Input | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Input : undefined
 }

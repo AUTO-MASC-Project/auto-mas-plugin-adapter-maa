@@ -13,7 +13,7 @@ import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 import { configName, existingPath, optionalText } from './native.ts'
 import { profileOption, profilesIn } from './profile-options.ts'
 import { applyMaaOverrides } from './maa-task-settings.ts'
-import { compileManagedMaaTasks, describeManagedMaaTasks, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
+import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
 const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
@@ -156,12 +156,26 @@ function maaConfigReader(script: Pick<Script, 'env'>, installation: ReturnType<t
   return { root, readConfig }
 }
 
-async function readLegacyTask(root: string, name: string, account: Input, reader: ReturnType<typeof maaConfigReader>) {
+async function readLegacyTask(root: string, name: string, account: Input, reader: ReturnType<typeof maaConfigReader>, allowCliConversion = true) {
   const path = await findConfig(join(root, 'tasks'), name, '旧版 MAA 任务配置', false)
-  if (!path) return undefined
+  if (!path || (!allowCliConversion && extname(path) === '.toml')) return undefined
   const task = await reader.readConfig(path, '旧版 MAA 任务配置')
   if (!Array.isArray(task.tasks)) throw new Error('旧版 MAA 任务配置缺少任务列表')
   return account.taskOverrides === undefined ? task : applyMaaOverrides(name, task, account.taskOverrides)
+}
+
+async function maaAccountTags(config: Input, account: Input) {
+  const name = account.taskSettings === undefined && legacyTaskName(config, account)
+  if (!name) return maaTaskTags(compileManagedMaaTasks(account.taskSettings, record(account.taskBase)))
+
+  // Listing accounts must not launch maa-cli to locate or convert an external configuration.
+  const root = optionalText(config, 'configRoot')
+  if (root) {
+    const reader = maaConfigReader({}, maaInstallation(config))
+    const task = await readLegacyTask(root, name, account, reader, false).catch(() => undefined)
+    if (task) return maaTaskTags(task)
+  }
+  return [{ text: '任务：外部配置', tone: 'info' as const }]
 }
 
 async function legacyTaskForEditor(script: Script, account: Input) {
@@ -246,9 +260,10 @@ async function runMaa(script: Script, options: RunOptions) {
   }
 }
 
-export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog } = {
+export const maa: AdapterSpec & { parseTaskLog: typeof parseMaaTaskLog; accountTags: typeof maaAccountTags } = {
   id: 'maa', title: '明日方舟 · maa-cli', group: '游戏专项',
   parseTaskLog: parseMaaTaskLog,
+  accountTags: maaAccountTags,
   description: '使用 maa-cli 和 MaaCore 执行账号的任务配置。',
   hostedScriptFields: ['command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
