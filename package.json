@@ -1,0 +1,75 @@
+{
+  "name": "@auto-mas/auto-mas-plugin-adapter-maa",
+  "version": "0.2.4",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "mas-development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "keywords": [
+    "auto-mas-plugin"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "AUTO-MAS maa Cordis component",
+  "mas": {
+    "hidden": false,
+    "category": "adapter",
+    "description": {
+      "zh": "通过 maa-cli 运行明日方舟自动化任务",
+      "en": "Run Arknights automation tasks with maa-cli"
+    }
+  },
+  "autoMas": {
+    "id": "maa",
+    "abi": 1,
+    "hostDependencies": {
+      "@maaxyz/maa-node": "5.16.1",
+      "cordis": "4.0.0-rc.13",
+      "jsonc-parser": "3.3.1",
+      "schemastery": "3.18.0",
+      "@auto-mas/plugin-sdk": "0.1.0",
+      "yaml": "2.8.2"
+    },
+    "optionalHostDependencies": [
+      "@maaxyz/maa-node"
+    ]
+  },
+  "peerDependencies": {
+    "@auto-mas/plugin-sdk": "0.1.0"
+  },
+  "optionalDependencies": {
+    "@maaxyz/maa-node": "5.16.1"
+  },
+  "packageManager": "yarn@4.14.1",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "prepack": "node build.mjs"
+  },
+  "devDependencies": {
+    "@auto-mas/plugin-sdk": "0.1.0",
+    "@element-plus/icons-vue": "2.3.2",
+    "@types/node": "24.19.2",
+    "@vitejs/plugin-vue": "6.0.11",
+    "cordis": "4.0.0-rc.13",
+    "element-plus": "2.14.8",
+    "jsonc-parser": "3.3.1",
+    "schemastery": "3.18.0",
+    "typescript": "6.0.2",
+    "vite": "8.3.8",
+    "vue": "3.5.46",
+    "yaml": "2.8.2"
+  }
+}

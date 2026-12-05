@@ -1,0 +1,288 @@
+import { execFile } from 'node:child_process'
+import { constants } from 'node:fs'
+import { access, mkdtemp, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, delimiter, dirname, extname, isAbsolute, join } from 'node:path'
+import { promisify } from 'node:util'
+import { parse as parseYaml } from 'yaml'
+import type { AdapterSpec } from '@auto-mas/plugin-sdk/server/adapters'
+import { runProcess, type Account, type Script } from '@auto-mas/plugin-sdk/server/execution'
+import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
+import type { Input } from '@auto-mas/plugin-sdk/server/ui'
+import { configName, existingPath, optionalText } from './native.ts'
+import { profileOption, profilesIn } from './profile-options.ts'
+import { applyMaaOverrides } from './maa-task-settings.ts'
+import { compileManagedMaaTasks, describeManagedMaaTasks, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
+
+const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
+const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
+const coreLibrary = process.platform === 'win32' ? 'MaaCore.dll' : process.platform === 'darwin' ? 'libMaaCore.dylib' : 'libMaaCore.so'
+const exec = promisify(execFile)
+
+function legacyTaskName(config: Input, account: Input) {
+  const task = optionalText(account, 'task') || optionalText(config, 'task')
+  return task ? configName(task, '任务') : undefined
+}
+
+export function maaInstallation(config: Input) {
+  const command = optionalText(config, 'command') || 'maa'
+  const configRoot = optionalText(config, 'configRoot')
+  const dataRoot = optionalText(config, 'dataRoot')
+  const env = {
+    ...(configRoot ? { MAA_CONFIG_DIR: configRoot } : {}),
+    ...(dataRoot ? { MAA_DATA_DIR: dataRoot, MAA_STATE_DIR: join(dataRoot, 'state'), MAA_CACHE_DIR: join(dataRoot, 'cache') } : {}),
+  }
+  return { command, env: configRoot || dataRoot ? env : undefined }
+}
+
+function launchMaa(config: Input, account: Input, task: string) {
+  const profile = optionalText(account, 'profile') || optionalText(config, 'profile')
+  const args = ['run', task, '--batch']
+  if (profile) args.push('--profile', configName(profile, '设备配置'))
+  const address = optionalText(config, 'address')
+  if (address) {
+    if (!/^[\w.:[\]-]{1,256}$/u.test(address) || address.startsWith('-')) throw new Error('MAA 的 ADB 设备地址或序列号无效')
+    args.push('--addr', address)
+  }
+  return { ...maaInstallation(config), args }
+}
+
+export function maaLaunch(config: Input, account: Input) {
+  return launchMaa(config, account, legacyTaskName(config, account) ?? '')
+}
+
+async function isFile(path: string) {
+  return (await stat(path).catch(error => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return undefined
+    throw error
+  }))?.isFile() === true
+}
+
+async function commandPath(value: string) {
+  if (!isAbsolute(value) && !executableNames.includes(value.toLowerCase())) throw new Error('请选择 maa-cli 的可执行文件')
+  const names = value === 'maa' ? ['maa', 'maa-cli'] : [value]
+  const paths = isAbsolute(value) ? [value] : (process.env.PATH ?? '').split(delimiter).flatMap(directory => {
+    if (!isAbsolute(directory)) return []
+    return names.map(name => join(directory, process.platform === 'win32' && !extname(name) ? `${name}.exe` : name))
+  })
+  let gui = false
+  for (const candidate of paths) {
+    if (!await isFile(candidate)) continue
+    if (basename(candidate).toLowerCase() === 'maa.exe' && await isFile(join(dirname(candidate), 'MAA.deps.json')) && await isFile(join(dirname(candidate), 'MAA.dll'))) {
+      gui = true
+      continue
+    }
+    if (await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate
+  }
+  if (gui) throw new Error('当前路径是 Windows 图形版 MAA.exe，请选择独立的 maa-cli 可执行文件')
+  throw new Error('找不到 maa-cli 可执行文件，请设置路径或将 maa/maa-cli 加入 PATH')
+}
+
+export async function maaProfiles(input: Input) {
+  const reader = maaConfigReader({}, maaInstallation(input))
+  const root = await reader.root().catch(() => undefined)
+  return root ? profilesIn(join(root, 'profiles'), fileExtensions) : []
+}
+
+async function findConfig(directory: string, name: string, label: string, required = true) {
+  const files = await Promise.all(fileExtensions.map(async ext => {
+    const path = join(directory, `${name}${ext}`)
+    return await isFile(path) ? path : undefined
+  }))
+  const matches = files.filter(path => path !== undefined)
+  if (required && !matches.length) throw new Error(`${label}不存在，请检查名称和 maa-cli 配置目录`)
+  if (matches.length > 1) throw new Error(`${label}有多个同名文件，请为各配置使用不同名称`)
+  return matches[0]
+}
+
+function record(value: unknown): Input | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Input : undefined
+}
+
+function withLoginSelector(task: Input, loginAccount: string) {
+  const tasks = Array.isArray(task.tasks) ? task.tasks : []
+  const first = record(tasks[0])
+  const params = record(first?.params)
+  const conditional = first?.variants !== undefined && (!Array.isArray(first.variants) || first.variants.length > 0)
+  const disabled = params?.enable !== undefined && params.enable !== true
+  if (first?.type !== 'StartUp' || conditional || disabled) {
+    throw new Error('已指定登录账号，账号任务需要先启用无条件的启动游戏（StartUp）')
+  }
+  const patchParams = (entry: Input) => {
+    const params = record(entry.params)
+    if (entry.params !== undefined && !params) throw new Error('MAA StartUp 的 params 必须是对象')
+    return { ...entry, params: { ...params, account_name: loginAccount } }
+  }
+  // Every later StartUp must use the same selector, including its variants.
+  return { ...task, tasks: tasks.map(value => {
+    const item = record(value)
+    if (item?.type !== 'StartUp') return value
+    const result = patchParams(item)
+    if (item.variants !== undefined) {
+      if (!Array.isArray(item.variants) || item.variants.some(variant => !record(variant))) throw new Error('MAA StartUp 的 variants 必须是对象列表')
+      return { ...result, variants: item.variants.map(patchParams) }
+    }
+    return result
+  }) }
+}
+
+function maaConfigReader(script: Pick<Script, 'env'>, installation: ReturnType<typeof maaInstallation>, command?: string, cwd?: string, signal?: AbortSignal) {
+  const env = installation.env
+  const query = async (args: string[], label: string) => {
+    const executable = command ?? await commandPath(installation.command)
+    try {
+      const { stdout } = await exec(executable, args, { cwd, env: { ...process.env, ...script.env, ...env }, signal, windowsHide: true, timeout: 8000, maxBuffer: 4 * 1024 * 1024 })
+      return stdout.trim()
+    } catch {
+      signal?.throwIfAborted()
+      throw new Error(label)
+    }
+  }
+  const root = async () => existingPath(env?.MAA_CONFIG_DIR || await query(['dir', 'config'], '无法查询 maa-cli 配置目录，请检查所选 CLI 或指定目录'), 'maa-cli 配置目录', true)
+  const readConfig = async (path: string, label: string) => {
+    try {
+      const ext = extname(path)
+      const content = ext === '.toml' ? await query(['convert', path, '-f', 'json'], `maa-cli 无法转换${label}`) : await readFile(path, { encoding: 'utf8', signal })
+      const input = content.replace(/^\uFEFF/u, '')
+      const value = record(ext === '.json' || ext === '.toml' ? JSON.parse(input) : parseYaml(input, { maxAliasCount: 25 }))
+      if (!value) throw new Error('Invalid configuration object')
+      return value
+    } catch {
+      signal?.throwIfAborted()
+      throw new Error(`${label}内容无效，请检查文件格式`)
+    }
+  }
+  return { root, readConfig }
+}
+
+async function readLegacyTask(root: string, name: string, account: Input, reader: ReturnType<typeof maaConfigReader>) {
+  const path = await findConfig(join(root, 'tasks'), name, '旧版 MAA 任务配置', false)
+  if (!path) return undefined
+  const task = await reader.readConfig(path, '旧版 MAA 任务配置')
+  if (!Array.isArray(task.tasks)) throw new Error('旧版 MAA 任务配置缺少任务列表')
+  return account.taskOverrides === undefined ? task : applyMaaOverrides(name, task, account.taskOverrides)
+}
+
+async function legacyTaskForEditor(script: Script, account: Input) {
+  const config = record(script.adapterConfig) ?? {}
+  try {
+    const name = legacyTaskName(config, account)
+    if (!name) return undefined
+    const reader = maaConfigReader(script, maaInstallation(config), undefined, script.cwd)
+    return await readLegacyTask(await reader.root(), name, account, reader)
+  } catch {
+    // A stale external configuration must not prevent opening or editing the account.
+    return undefined
+  }
+}
+
+export async function maaTaskSettings(script: Script, selected?: Account) {
+  const account = record(selected?.accountConfig) ?? {}
+  const settings = account.taskSettings
+  const base = settings === undefined ? await legacyTaskForEditor(script, account) : record(account.taskBase)
+  return { ...describeManagedMaaTasks(settings, base), ...(base && settings === undefined ? { legacy: true } : {}) }
+}
+
+async function resolveMaaRun(script: Script, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const account = record(script.accountConfig) ?? {}
+  const config = record(script.adapterConfig) ?? {}
+  const settings = account.taskSettings
+  const legacyName = settings === undefined ? legacyTaskName(config, account) : undefined
+  const launch = launchMaa({ ...config, address: config.address || script.address }, account, '')
+  const command = await commandPath(launch.command)
+  const cwd = script.cwd ? await existingPath(script.cwd, 'MAA 工作目录', true) : undefined
+  const env = launch.env
+  if (env?.MAA_DATA_DIR) {
+    const data = await existingPath(env.MAA_DATA_DIR, 'MaaCore 数据目录', true)
+    if (!await isFile(join(data, 'lib', coreLibrary))) throw new Error(`MaaCore 数据目录缺少 lib/${coreLibrary}`)
+    await existingPath(join(data, 'resource'), 'MaaCore 资源目录', true)
+  }
+  const reader = maaConfigReader(script, launch, command, cwd, signal)
+  const profile = optionalText(account, 'profile') || optionalText(config, 'profile')
+  const root = profile || env?.MAA_CONFIG_DIR ? await reader.root() : legacyName ? await reader.root().catch(() => {
+    signal?.throwIfAborted()
+    return undefined
+  }) : undefined
+  if (root) {
+    const profilePath = await findConfig(join(root, 'profiles'), profile || 'default', 'MAA 设备配置', !!profile)
+      ?? await findConfig(root, 'asst', 'MAA 设备配置', false)
+    if (profilePath) {
+      const device = await reader.readConfig(profilePath, 'MAA 设备配置')
+      if (device.connection !== undefined && !record(device.connection)) throw new Error('MAA 设备配置中的 connection 必须是对象')
+      const path = optionalText(record(device.connection) ?? {}, 'adb_path')
+      if (path && isAbsolute(path) && !await isFile(path)) throw new Error('MAA 设备配置里的 ADB 程序不存在')
+    }
+  }
+  const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, account, reader) : undefined
+  const task = legacyTask ?? compileManagedMaaTasks(settings, record(account.taskBase))
+  const loginAccount = optionalText(script, 'loginAccount')
+  return { command, args: launch.args, cwd, env, loginAccount, task: loginAccount ? withLoginSelector(task, loginAccount) : task }
+}
+
+export async function validateMaaRun(script: Script, signal?: AbortSignal) {
+  await resolveMaaRun(script, signal)
+}
+
+async function runMaa(script: Script, options: RunOptions) {
+  const { loginAccount, task, ...run } = await resolveMaaRun(script, options.signal)
+  // maa-cli emits task progress at Info, above its default Warn filter.
+  const launch = { ...script, ...run, env: { ...script.env, ...run.env, MAA_LOG: 'info' } }
+  const directory = await mkdtemp(join(tmpdir(), 'masc-maa-task-'))
+  const path = join(directory, 'task.json')
+  try {
+    await writeFile(path, JSON.stringify(task), { mode: 0o600, signal: options.signal })
+    const args = [...run.args]
+    args[1] = path
+    await runProcess({ ...launch, args }, loginAccount
+      ? { ...options, log: line => options.log(line.replaceAll(loginAccount, '[已隐藏账号]')) }
+      : options)
+  } finally {
+    await rm(path, { force: true })
+    await rmdir(directory)
+  }
+}
+
+export const maa: AdapterSpec = {
+  id: 'maa', title: '明日方舟 · maa-cli', group: '游戏专项',
+  description: '使用 maa-cli 和 MaaCore 执行账号的任务配置。',
+  hostedScriptFields: ['command', 'configRoot', 'dataRoot', 'profile'],
+  hostedAccountFields: ['taskSettings'],
+  scriptFields: [
+    { key: 'command', label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath' },
+    { key: 'configRoot', label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true },
+    { key: 'dataRoot', label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, hint: '使用包含 lib 和 resource 的目录，独立保存运行状态和缓存。' },
+    { key: 'profile', label: '设备配置名（可选）' },
+  ],
+  accountFields: [
+    { key: 'loginAccount', label: '登录账号', hint: '填写已登录账号的唯一识别值或尾号，运行时自动切换。' },
+    profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'),
+    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'maa-task-settings' },
+  ],
+  prepare: async (input, previous) => {
+    const rawCommand = optionalText(input, 'command')
+    const command = rawCommand ? await existingPath(rawCommand, 'maa-cli 可执行文件') : ''
+    if (command) {
+      if (!executableNames.includes(basename(command).toLowerCase())) throw new Error('请选择 maa-cli 的可执行文件')
+      await commandPath(command)
+    }
+    const rawConfigRoot = optionalText(input, 'configRoot')
+    const configRoot = rawConfigRoot ? await existingPath(rawConfigRoot, 'maa-cli 配置目录', true) : ''
+    const rawDataRoot = optionalText(input, 'dataRoot')
+    const dataRoot = rawDataRoot ? await existingPath(rawDataRoot, 'MaaCore 数据目录', true) : ''
+    const profile = optionalText(input, 'profile')
+    if (profile) configName(profile, '设备配置')
+    return { command, configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}), installRoot: dataRoot || configRoot || (isAbsolute(command) ? dirname(command) : undefined) }
+  },
+  validateRun: validateMaaRun,
+  async prepareAccount(script, input, previous = {}) {
+    const { task, taskOverrides, taskBase, taskSettings } = previous
+    const settings = input.taskSettings ?? taskSettings
+    if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }
+    const normalized = normalizeManagedMaaSettings(settings)
+    const base = taskSettings === undefined ? await legacyTaskForEditor(script, previous) : record(taskBase)
+    compileManagedMaaTasks(normalized, base)
+    return { ...input, taskSettings: normalized, ...(base ? { taskBase: base } : {}) }
+  },
+  run: runMaa,
+}
