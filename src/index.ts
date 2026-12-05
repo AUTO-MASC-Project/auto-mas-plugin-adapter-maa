@@ -5,7 +5,7 @@ import { scopedProfileOptions } from './shared/game-plugins/profile-options.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
-import { hasNativeConfig, openNativeAccount, nativeProgram } from './native-maa.ts'
+import { hasNativeWorkspace, openNativeAccount, nativeProgram } from './native-maa.ts'
 import { dirname } from 'node:path'
 import { createStageOptions } from './stage-options.ts'
 
@@ -30,8 +30,9 @@ export default function createFeature() {
         if (!canRead()) throw new Error('无法读取此账号的任务设置')
         try {
           if (script.adapterConfig?.mode === 'native') {
-            return { native: true, tasks: [], canOpen: actor?.role === 'admin' && !input.businessOnly,
-              configured: !!account && await hasNativeConfig(script, account.id) }
+            const configured = !!account && await hasNativeWorkspace(script, account.id)
+            if (!canRead()) throw new Error('托管授权已变更')
+            return { native: true, tasks: [], canOpen: actor?.role === 'admin' && !input.businessOnly, configured }
           }
           const settings = await maaTaskSettings(script, account)
           if (!canRead()) throw new Error('托管授权已变更')
@@ -49,7 +50,7 @@ export default function createFeature() {
         if (isCurrent?.() === false) throw new Error('授权已变更')
         const runner = scope.get('mas.runner') as Runner
         const release = runner.claimInstallation(dirname(command))
-        try { await openNativeAccount(script, account.id, input.seed, release) }
+        try { await openNativeAccount(script, account.id, input.seed, release, isCurrent) }
         catch (error) { release(); throw error }
         return { message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
       } }, {

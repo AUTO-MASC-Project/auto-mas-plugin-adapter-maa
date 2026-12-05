@@ -31,8 +31,8 @@
     "hidden": false,
     "category": "adapter",
     "description": {
-      "zh": "通过 maa-cli 运行明日方舟自动化任务",
-      "en": "Run Arknights automation tasks with maa-cli"
+      "zh": "通过 maa-cli 或原生 MAA 窗口运行明日方舟自动化任务",
+      "en": "Run Arknights automation tasks with maa-cli or the Windows MAA client"
     }
   },
   "autoMas": {

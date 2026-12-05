@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -10,6 +10,7 @@ import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plug
 
 export async function nativeProgram(value: unknown) {
   if (process.platform !== 'win32') throw new Error('MAA 原生窗口需要 Windows 桌面')
+  if (typeof value === 'string') value = value.trim()
   if (typeof value !== 'string' || !isAbsolute(value) || basename(value).toLowerCase() !== 'maa.exe') throw new Error('请选择 Windows 图形版 MAA.exe')
   const path = await realpath(value)
   for (const file of [path, join(dirname(path), 'MAA.dll'), join(dirname(path), 'MAA.deps.json')]) {
@@ -21,15 +22,22 @@ export async function nativeProgram(value: unknown) {
 function profileRoot(script: Script, accountId?: unknown) {
   if (typeof accountId !== 'string' || !accountId) throw new Error('请先保存账号，并选择该账号执行原生 MAA')
   const key = createHash('sha256').update(JSON.stringify([script.id, accountId])).digest('hex')
-  return join(process.env.LOCALAPPDATA || homedir(), 'AUTO-MASC', 'maa-native', key)
+  const tempRoots = [tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]
+    .filter((path): path is string => !!path).map(path => resolve(path).toLowerCase() + sep)
+  const locations = [join(process.env.LOCALAPPDATA || homedir(), 'AUTO-MASC'), join(homedir(), '.cordis-mas')]
+  for (const location of locations) {
+    const root = resolve(location, 'maa-native', key)
+    if (!tempRoots.some(temp => (root.toLowerCase() + sep).startsWith(temp))) return root
+  }
+  throw new Error('MAA 不能从临时目录启动，请将 Windows 用户数据目录设置在临时目录以外')
 }
 
 async function exists(path: string) {
   return lstat(path).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error })
 }
 
-export function hasNativeConfig(script: Script, accountId: string) {
-  return exists(join(profileRoot(script, accountId), 'editor', 'config', 'gui.new.json'))
+export function hasNativeWorkspace(script: Script, accountId: string) {
+  return exists(join(profileRoot(script, accountId), 'editor'))
 }
 
 async function copyTree(from: string, to: string) {
@@ -54,7 +62,102 @@ async function discard(parent: string, path: string) {
   await rm(path, { recursive: true, force: true })
 }
 
-export async function openNativeAccount(script: Script, accountId: string, seed: unknown, release: () => void) {
+async function readJson(path: string) {
+  return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''))
+}
+
+async function saveJson(path: string, value: unknown) {
+  const temp = path + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(temp, JSON.stringify(value))
+    await rename(temp, path)
+  } finally { await rm(temp, { force: true }) }
+}
+
+// Older WPF versions keep the task queue in gui.new.json and the launch flags as strings in gui.json.
+async function configureWindow(directory: string, run?: Script) {
+  const config = join(directory, 'config')
+  const modern = join(config, 'gui.new.json')
+  const legacy = join(config, 'gui.json')
+  let officialClient = false
+  if (await exists(legacy)) {
+    const doc = await readJson(legacy)
+    const selected = doc.Configurations?.[doc.Current || 'Default']
+    if (selected) {
+      selected['Start.RunDirectly'] = run ? 'True' : 'False'
+      selected['Start.OpenEmulatorAfterLaunch'] = 'False'
+      officialClient = selected['Start.ClientType'] === 'Official'
+      if (run) {
+        selected['Start.StartGame'] = 'True'
+        selected['MainFunction.PostActions'] = '8'
+        if (run.address) Object.assign(selected, { 'Connect.Address': run.address, 'Connect.AutoDetect': 'False', 'Connect.AlwaysAutoDetect': 'False' })
+      }
+    }
+    const global = doc.Global ??= {}
+    if (!run) global['Start.MinimizeDirectly'] = 'False'
+    for (const key of Object.keys(global)) if (/^Timer\.Timer\d+$/.test(key)) global[key] = 'False'
+    for (const key of ['StartupUpdateCheck', 'ScheduledUpdateCheck', 'AutoDownloadUpdatePackage', 'AutoInstallUpdatePackage']) global['VersionUpdate.' + key] = 'False'
+    await saveJson(legacy, doc)
+  }
+  if (!await exists(modern) && !run) return // MAA creates its initial configuration on first launch.
+  const doc = await readJson(modern)
+  const selected = doc.Configurations?.[doc.Current || 'Default']
+  if (!selected) throw new Error('无法读取 MAA 当前选中的原生配置')
+  const gui = selected.Gui ??= {}
+  Object.assign(gui.StartUpSettings ??= {}, { RunDirectly: !!run, StartEmulator: false })
+  if (run) {
+    const tasks = selected.TaskQueue
+    if (!Array.isArray(tasks) || !tasks.some(task => task && task.IsEnable !== false)) throw new Error('请在原生窗口中启用至少一项任务并保存')
+    Object.assign(gui.RuntimeSettings ??= {}, { StartGame: true })
+    gui.PostActions = 8 // ExitSelf
+    if (run.address) Object.assign(gui.ConnectSettings ??= {}, { Address: run.address, AutoDetect: false, AlwaysAutoDetect: false })
+    if (run.loginAccount) {
+      const startup = tasks.find(task => task?.TaskType === 'StartUp' && task.IsEnable !== false)
+      if (!startup) throw new Error('指定登录账号时，请在原生配置启用开始唤醒任务')
+      const official = gui.RuntimeSettings.ClientType === undefined ? officialClient : [0, 'Official'].includes(gui.RuntimeSettings.ClientType)
+      startup.AccountName = official && /^\d{11}$/.test(run.loginAccount)
+        ? run.loginAccount.slice(0, 3) + '****' + run.loginAccount.slice(7) : run.loginAccount
+      startup.AccountSwitchEnabled = true
+    }
+  } else {
+    (doc.Gui ??= {}).MinimizeOnStartup = false
+  }
+  for (const timer of Object.values(doc.Timers?.List ?? doc.Timers ?? {})) {
+    if (timer && typeof timer === 'object' && 'IsEnabled' in timer) timer.IsEnabled = false
+  }
+  Object.assign(doc.Update ??= {}, { CheckOnStartup: false, CheckOnSchedule: false, AutoDownloadUpdatePackage: false, AutoInstallUpdatePackage: false })
+  if (doc.VersionUpdate) Object.assign(doc.VersionUpdate, { UpdateCheck: false, UpdateAutoCheck: false, AutoDownloadUpdatePackage: false, AutoInstallUpdatePackage: false })
+  await saveJson(modern, doc)
+}
+
+async function installationStamp(command: string) {
+  const library = await stat(join(dirname(command), 'MAA.dll'))
+  const core = await stat(join(dirname(command), 'MaaCore.dll')).catch(() => undefined)
+  return JSON.stringify([command, library.size, library.mtimeMs, core?.size, core?.mtimeMs])
+}
+
+async function refreshEditor(command: string, root: string, editor: string) {
+  const stamp = await installationStamp(command)
+  const marker = join(root, 'installation.json')
+  if (await exists(marker) && await readFile(marker, 'utf8') === stamp) return
+  await copyProgram(command, editor)
+  await writeFile(marker, stamp)
+}
+
+// A terminated host may leave the run configuration mounted. The saved directory is always
+// the editor's original, even if termination occurred between the two directory renames.
+async function restoreEditorConfig(root: string, editor: string) {
+  const saved = join(root, 'saved-config')
+  if (!await exists(saved)) return
+  const config = join(editor, 'config')
+  const trash = await mkdtemp(join(root, 'run-'))
+  try {
+    if (await exists(config)) await rename(config, join(trash, 'config'))
+    await rename(saved, config)
+  } finally { await discard(root, trash) }
+}
+
+export async function openNativeAccount(script: Script, accountId: string, seed: unknown, release: () => void, isCurrent?: () => boolean) {
   const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
   const root = profileRoot(script, accountId)
   await mkdir(root, { recursive: true })
@@ -66,11 +169,23 @@ export async function openNativeAccount(script: Script, accountId: string, seed:
       await copyProgram(command, temp)
       if (seed === 'installed') {
         await copyTree(join(dirname(command), 'config'), join(temp, 'config'))
-      } else if (seed !== 'blank') throw new Error('请选择新建空白配置或从安装目录导入')
+      } else if (seed === 'blank') {
+        // A valid empty legacy shell avoids the corrupt-config warning on MAA 6.12.
+        // Leave gui.new.json absent so WPF creates its own version-specific default task list.
+        await mkdir(join(temp, 'config'))
+        await saveJson(join(temp, 'config', 'gui.json'), { Current: 'Default', Configurations: { Default: {} }, Global: {} })
+      } else throw new Error('请选择新建空白配置或从安装目录导入')
+      await configureWindow(temp)
       await rename(temp, editor)
+      await writeFile(join(root, 'installation.json'), await installationStamp(command))
     } finally { await discard(root, temp) }
-  } else if (seed === 'installed') throw new Error('此账号已有工作副本，请直接编辑')
-  // Start-up settings are only forced in the separate unattended run copy.
+  } else {
+    if (seed === 'installed') throw new Error('此账号已有工作副本，请直接编辑')
+    await restoreEditorConfig(root, editor)
+    await refreshEditor(command, root, editor)
+    await configureWindow(editor)
+  }
+  if (isCurrent?.() === false) throw new Error('授权已变更')
   const child = spawn(exe, ['--skip-startup-auto-run'], { cwd: editor, detached: true, stdio: 'ignore', shell: false })
   child.once('close', release)
   await new Promise<void>((ok, fail) => { child.once('spawn', ok); child.once('error', fail) })
@@ -81,49 +196,40 @@ export async function validateNative(script: Script) {
   const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
   const root = profileRoot(script, script.accountId)
   const editor = join(root, 'editor')
-  if (!await exists(join(editor, 'config', 'gui.new.json'))) throw new Error('请先在该账号点击「用 MAA 编辑」，保存任务并退出窗口')
+  if (!await exists(join(editor, 'config', 'gui.new.json')) && !await exists(join(root, 'saved-config', 'gui.new.json'))) throw new Error('请先在该账号点击「用 MAA 编辑」，保存任务并退出窗口')
   return { command, root, editor }
 }
 
 export async function runNative(script: Script, options: RunOptions) {
   const { command, root, editor } = await validateNative(script)
   await assertWindowsProgramIdle(join(editor, 'MAA.exe'), options.signal)
+  await restoreEditorConfig(root, editor)
+  await refreshEditor(command, root, editor)
+  const config = join(editor, 'config')
   const temp = await mkdtemp(join(root, 'run-'))
+  let mounted = false
   try {
-    await copyProgram(command, temp)
-    await copyTree(join(editor, 'config'), join(temp, 'config'))
-    const file = join(temp, 'config', 'gui.new.json')
-    const doc = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
-    const selected = doc.Configurations?.[doc.Current || 'Default']
-    if (!selected || !Array.isArray(selected.TaskQueue) || !selected.TaskQueue.some((task: {IsEnable?: boolean}) => task.IsEnable !== false)) {
-      throw new Error('请在原生窗口中启用至少一项任务并保存')
-    }
-    const gui = selected.Gui ??= {}
-    Object.assign(gui.StartUpSettings ??= {}, { RunDirectly: true, StartEmulator: false })
-    Object.assign(gui.RuntimeSettings ??= {}, { StartGame: true })
-    gui.PostActions = 8 // Exit MAA after the queue completes.
-    if (script.address) Object.assign(gui.ConnectSettings ??= {}, { Address: script.address, AutoDetect: false, AlwaysAutoDetect: false })
-    if (script.loginAccount) {
-      const startup = selected.TaskQueue.find((task: {TaskType?: string; IsEnable?: boolean}) => task.TaskType === 'StartUp' && task.IsEnable !== false)
-      if (!startup) throw new Error('指定登录账号时，请在原生配置启用开始唤醒任务')
-      startup.AccountName = gui.RuntimeSettings.ClientType === 0 && /^\d{11}$/.test(script.loginAccount)
-        ? script.loginAccount.slice(0, 3) + '****' + script.loginAccount.slice(7) : script.loginAccount
-      startup.AccountSwitchEnabled = true
-    }
-    for (const timer of doc.Timers?.List ?? []) timer.IsEnabled = false
-    Object.assign(doc.Update ??= {}, { CheckOnSchedule: false, AutoDownloadUpdatePackage: false, AutoInstallUpdatePackage: false })
-    await writeFile(file, JSON.stringify(doc))
+    await copyTree(config, join(temp, 'config'))
+    await configureWindow(temp, script)
     options.signal.throwIfAborted()
+    await rename(config, join(root, 'saved-config'))
+    mounted = true
+    await rename(join(temp, 'config'), config)
     let completed = false
-    await runObservedProcess({ ...script, command: join(temp, 'MAA.exe'), cwd: temp, args: [] },
-      { ...options, log: () => {} }, { directory: join(temp, 'debug'), filenames: /^gui\.log$/i }, {
+    await runObservedProcess({ ...script, command: join(editor, 'MAA.exe'), cwd: editor, args: [] },
+      { ...options, log: () => {} }, { directory: join(editor, 'debug'), filenames: /^gui\.log$/i }, {
         get complete() { return completed },
-        consume(line) { if (/任务已全部完成|任務已全部完成|All tasks (?:have been )?completed|모든 작업을 완료|全てのタスクが完了/i.test(line)) completed = true },
+        consume(line, source) {
+          if (source === 'file' && /任务已全部完成|任務已全部完成|All (?:task\(s\)|tasks) (?:have been )?completed|모든 작업을 완료|(?:すべて|全て)のタスクが完了/i.test(line)) completed = true
+        },
         finish(error) {
           if (error) throw error
           if (!completed) throw new Error('MAA 已退出，但原生日志未确认任务全部完成')
           options.log('原生 MAA 任务已全部完成')
         },
       })
-  } finally { await discard(root, temp) }
+  } finally {
+    try { if (mounted) await restoreEditorConfig(root, editor) }
+    finally { await discard(root, temp) }
+  }
 }
