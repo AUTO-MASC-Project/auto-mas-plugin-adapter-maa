@@ -14,9 +14,9 @@ import { createStageOptions } from './stage-options.ts'
 export default function createFeature(runtime: FeatureRuntime) {
   const files = runtime.files.forPlugin('maa')
   const profileRoot = createNativeProfileRoot(files, runtime.dataDir)
-  const maa = createMaa(profileRoot)
+  const maa = createMaa(files, profileRoot)
   return adapterFeature(maa, { icon: new URL('./assets/maa.png', import.meta.url), apply(ctx) {
-    scopedProfileOptions(ctx, maa.id, 'maa.profiles', maaProfiles)
+    scopedProfileOptions(ctx, maa.id, 'maa.profiles', input => maaProfiles(files, input))
     ctx.inject(['mas.ui', 'mas.scripts'], scope => {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
@@ -39,7 +39,7 @@ export default function createFeature(runtime: FeatureRuntime) {
             if (!canRead()) throw new Error('托管授权已变更')
             return { native: true, tasks: [], canOpen: actor?.role === 'admin' && !input.businessOnly, configured }
           }
-          const settings = await maaTaskSettings(script, account)
+          const settings = await maaTaskSettings(files, script, account)
           if (!canRead()) throw new Error('托管授权已变更')
           return !managesWorkspace() || input.businessOnly === true ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
         } catch (error) {
