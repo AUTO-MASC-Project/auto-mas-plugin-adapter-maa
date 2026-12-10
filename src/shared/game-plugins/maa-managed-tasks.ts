@@ -30,7 +30,7 @@ const client: FieldSpec = {
 }
 const stageField: FieldSpec = { key: 'stage', label: '关卡（留空使用当前或上次关卡）', kind: 'text', value: '' }
 const medicineField: FieldSpec = { key: 'medicine', label: '理智药上限', kind: 'number', value: 0, min: 0, max: 9999 }
-const seriesField: FieldSpec = { key: 'series', label: '连战倍率（−1 保持，0 自动）', kind: 'number', value: 1, min: -1, max: 6 }
+const seriesField: FieldSpec = { key: 'series', label: '连战倍率（−1 保持，0 自动）', kind: 'number', value: 1, min: -1, max: 10 }
 const taskSpecs: TaskSpec[] = [
   { key: 'StartUp', label: '开始唤醒', fields: [enable, client,
     { key: 'start_game_enabled', label: '自动启动游戏', kind: 'boolean', value: true, legacyValue: false },
@@ -213,6 +213,18 @@ function entries(input: Input): unknown[] {
   return input.tasks
 }
 
+function settingsClient(stored: Settings, base?: Input) {
+  if (!base) return stored.StartUp?.client_type ?? client.value
+  if (valid(client, base.client_type)) return base.client_type
+  const startup = entries(base).map(object).find(task => task?.type === 'StartUp')
+  const selected = object(startup?.params)?.client_type
+  return valid(client, selected) ? selected : client.value
+}
+
+function seriesLimit(clientType: Value) {
+  return clientType === 'Official' || clientType === 'Bilibili' ? 10 : 6
+}
+
 function legacyRows(base: Input): LegacyRow[] {
   const tasks = entries(base)
   return taskSpecs.map(spec => {
@@ -252,15 +264,21 @@ function legacyRows(base: Input): LegacyRow[] {
   })
 }
 
-export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[] } {
+export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[]; stageServer: Value } {
   const stored = readSettings(settings)
-  if (base) return { tasks: legacyRows(base).map(({ view }) => ({
-    ...view, fields: view.fields.map(field => ({ ...field, value: stored[view.key]?.[field.key] ?? field.value })),
+  const stageServer = settingsClient(stored, base)
+  const max = seriesLimit(stageServer)
+  const describedField = (key: TaskKey, field: FieldSpec) => {
+    const result = withValue(field, stored[key]?.[field.key] ?? field.value)
+    return field.key === 'series' ? { ...result, max } : result
+  }
+  if (base) return { stageServer, tasks: legacyRows(base).map(({ view }) => ({
+    ...view, fields: view.fields.map(field => describedField(view.key, field)),
   })) }
-  return { tasks: taskSpecs.map(spec => ({
+  return { stageServer, tasks: taskSpecs.map(spec => ({
     key: spec.key, label: spec.label,
     fields: spec.fields.filter(field => spec.key !== 'StartUp' || field !== enable)
-      .map(field => withValue(field, stored[spec.key]?.[field.key] ?? field.value)),
+      .map(field => describedField(spec.key, field)),
   })) }
 }
 
@@ -293,6 +311,9 @@ function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
 
 export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input {
   const stored = readSettings(settings)
+  const series = stored.Fight?.series
+  const limit = seriesLimit(settingsClient(stored, base))
+  if (typeof series === 'number' && series > limit) throw new Error(`当前区服的连战倍率上限为 ${limit}`)
   if (!base) {
     if (stored.StartUp?.enable === false) throw new Error('MAA 任务需要先唤醒游戏')
     const clientType = stored.StartUp?.client_type ?? client.value
