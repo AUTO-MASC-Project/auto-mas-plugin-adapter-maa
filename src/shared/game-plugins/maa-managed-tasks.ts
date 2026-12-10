@@ -213,16 +213,27 @@ function entries(input: Input): unknown[] {
   return input.tasks
 }
 
-function settingsClient(stored: Settings, base?: Input) {
-  if (!base) return stored.StartUp?.client_type ?? client.value
-  if (valid(client, base.client_type)) return base.client_type
-  const startup = entries(base).map(object).find(task => task?.type === 'StartUp')
-  const selected = object(startup?.params)?.client_type
-  return valid(client, selected) ? selected : client.value
+function legacyTaskParams(base: Input, key: TaskKey) {
+  const tasks = entries(base).map(object).filter(task => task?.type === key)
+  const [task] = tasks
+  if (tasks.length === 1 && task?.condition === undefined &&
+      (task?.variants === undefined || Array.isArray(task.variants) && !task.variants.length)) return object(task?.params)
 }
 
-function seriesLimit(clientType: Value) {
+function settingsClient(stored: Settings, base?: Input) {
+  if (!base) return stored.StartUp?.client_type ?? client.value
+  return [legacyTaskParams(base, 'Fight')?.client_type, base.client_type, legacyTaskParams(base, 'StartUp')?.client_type]
+    .find(value => valid(client, value))
+}
+
+function seriesLimit(clientType: Value | undefined, base?: Input) {
+  const server = base && legacyTaskParams(base, 'Fight')?.server
+  if (typeof server === 'string' && server && server !== 'CN') return 6
   return clientType === 'Official' || clientType === 'Bilibili' ? 10 : 6
+}
+
+function checkSeries(series: Value | undefined, limit: number) {
+  if (typeof series === 'number' && series > limit) throw new Error(`当前区服的连战倍率上限为 ${limit}`)
 }
 
 function legacyRows(base: Input): LegacyRow[] {
@@ -266,8 +277,9 @@ function legacyRows(base: Input): LegacyRow[] {
 
 export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[]; stageServer: Value } {
   const stored = readSettings(settings)
-  const stageServer = settingsClient(stored, base)
-  const max = seriesLimit(stageServer)
+  const selected = settingsClient(stored, base)
+  const stageServer = selected ?? client.value
+  const max = seriesLimit(selected, base)
   const describedField = (key: TaskKey, field: FieldSpec) => {
     const result = withValue(field, stored[key]?.[field.key] ?? field.value)
     return field.key === 'series' ? { ...result, max } : result
@@ -311,12 +323,10 @@ function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
 
 export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input {
   const stored = readSettings(settings)
-  const series = stored.Fight?.series
-  const limit = seriesLimit(settingsClient(stored, base))
-  if (typeof series === 'number' && series > limit) throw new Error(`当前区服的连战倍率上限为 ${limit}`)
   if (!base) {
     if (stored.StartUp?.enable === false) throw new Error('MAA 任务需要先唤醒游戏')
     const clientType = stored.StartUp?.client_type ?? client.value
+    if (stored.Fight?.enable === true) checkSeries(stored.Fight.series, seriesLimit(clientType))
     return {
       client_type: clientType,
       tasks: taskSpecs.filter(spec => spec.key === 'StartUp' || stored[spec.key]?.enable === true)
@@ -327,6 +337,7 @@ export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input 
   const tasks = [...entries(base)]
   // Without a document-wide client type, let maa-cli evaluate the existing tasks before picking one.
   const clientType = valid(client, base.client_type) ? base.client_type : undefined
+  const limit = seriesLimit(settingsClient(stored, base), base)
   let startup: ReturnType<typeof newTask> | undefined
   for (const { view, spec, entry, index } of legacyRows(base)) {
     const patch = stored[spec.key]
@@ -334,6 +345,7 @@ export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input 
     if (Object.keys(patch).some(key => !view.fields.some(field => field.key === key))) {
       throw new Error(`「${spec.label}」的覆盖项与原任务设置冲突，请清除覆盖后重试`)
     }
+    if (spec.key === 'Fight' && (patch.enable ?? (entry && object(entry.params)?.enable !== false))) checkSeries(patch.series, limit)
     if (entry && index !== undefined) {
       tasks[index] = { ...entry, params: { ...object(entry.params), ...patch } }
     } else if (patch.enable === true) {

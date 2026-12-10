@@ -146,7 +146,8 @@ function fieldValue(task: Task, field: TaskField) {
 }
 
 function fieldMaximum(field: TaskField) {
-  if (field.key !== 'series' || !stageServer.value) return field.max
+  const editsClient = settings.value?.tasks.some(task => task.key === 'StartUp' && task.fields.some(field => field.key === 'client_type'))
+  if (field.key !== 'series' || !editsClient || !stageServer.value) return field.max
   return ['Official', 'Bilibili'].includes(stageServer.value) ? 10 : 6
 }
 
