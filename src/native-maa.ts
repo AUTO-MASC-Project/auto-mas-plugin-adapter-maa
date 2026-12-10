@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { copyTree, exists } from './native-copy.ts'
 import { migratedInstallationStamp, type NativeProfileRoot } from './native-profiles.ts'
+import { listConfigBackups, restoreConfigBackup, snapshotConfig } from './native-config-backups.ts'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
@@ -19,8 +20,9 @@ export async function nativeProgram(value: unknown) {
   return path
 }
 
-export async function hasNativeWorkspace(profileRoot: NativeProfileRoot, script: Script, accountId: string) {
-  return exists(join(await profileRoot(script.id, accountId), 'editor'))
+export async function nativeAccountStatus(profileRoot: NativeProfileRoot, script: Script, accountId: string, canOpen: boolean) {
+  const root = await profileRoot(script.id, accountId)
+  return { configured: await exists(join(root, 'editor')), ...(canOpen ? { backups: await listConfigBackups(root) } : {}) }
 }
 
 async function copyProgram(command: string, target: string) {
@@ -159,13 +161,27 @@ export async function openNativeAccount(profileRoot: NativeProfileRoot, script: 
     if (seed === 'installed') throw new Error('此账号已有工作副本，请直接编辑')
     await restoreEditorConfig(root, editor)
     await refreshEditor(command, root, editor)
+    const config = join(editor, 'config')
+    if (await exists(join(config, 'gui.new.json'))) await snapshotConfig(root, config)
     await configureWindow(editor)
   }
+  const backups = await listConfigBackups(root)
   if (isCurrent?.() === false) throw new Error('授权已变更')
   const child = spawn(exe, ['--skip-startup-auto-run'], { cwd: editor, detached: true, stdio: 'ignore', shell: false })
   child.once('close', release)
   await new Promise<void>((ok, fail) => { child.once('spawn', ok); child.once('error', fail) })
   child.unref()
+  return backups
+}
+
+export async function restoreNativeAccount(profileRoot: NativeProfileRoot, script: Script, accountId: string, backupId: unknown, isCurrent?: () => boolean) {
+  const root = await profileRoot(script.id, accountId)
+  const editor = join(root, 'editor')
+  await assertWindowsProgramIdle(join(editor, 'MAA.exe'), AbortSignal.timeout(10000))
+  if (isCurrent?.() === false) throw new Error('授权已变更')
+  await restoreEditorConfig(root, editor)
+  await restoreConfigBackup(root, join(editor, 'config'), backupId, isCurrent)
+  return listConfigBackups(root)
 }
 
 export async function validateNative(profileRoot: NativeProfileRoot, script: Script) {

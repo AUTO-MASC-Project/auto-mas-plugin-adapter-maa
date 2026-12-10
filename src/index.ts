@@ -6,7 +6,7 @@ import { scopedProfileOptions } from './shared/game-plugins/profile-options.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
-import { hasNativeWorkspace, openNativeAccount, nativeProgram } from './native-maa.ts'
+import { nativeAccountStatus, nativeProgram, openNativeAccount, restoreNativeAccount } from './native-maa.ts'
 import { createNativeProfileRoot } from './native-profiles.ts'
 import { dirname } from 'node:path'
 import { createStageOptions } from './stage-options.ts'
@@ -21,6 +21,14 @@ export default function createFeature(runtime: FeatureRuntime) {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
       const stageOptions = createStageOptions()
+      const nativeAccount = (input: Record<string, unknown>) => {
+        const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const account = typeof input.accountId === 'string' && scripts.getAccount(input.accountId)
+        if (!script || script.adapter !== maa.id || script.adapterConfig?.mode !== 'native' || !account || account.scriptId !== script.id) {
+          throw new Error('请选择原生模式托管下的已保存账号')
+        }
+        return { script, account }
+      }
       ui.scope(scope, undefined, { 'maa.task.settings': async (input, actor, isCurrent) => {
         const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
         if (!script || script.adapter !== maa.id) throw new Error('未找到对应的 MAA 托管')
@@ -35,9 +43,10 @@ export default function createFeature(runtime: FeatureRuntime) {
         if (!canRead()) throw new Error('无法读取此账号的任务设置')
         try {
           if (script.adapterConfig?.mode === 'native') {
-            const configured = !!account && await hasNativeWorkspace(profileRoot, script, account.id)
+            const canOpen = actor?.role === 'admin' && input.businessOnly !== true
+            const status = account ? await nativeAccountStatus(profileRoot, script, account.id, canOpen) : { configured: false }
             if (!canRead()) throw new Error('托管授权已变更')
-            return { native: true, tasks: [], canOpen: actor?.role === 'admin' && !input.businessOnly, configured }
+            return { native: true, tasks: [], canOpen, ...status }
           }
           const settings = await maaTaskSettings(files, script, account)
           if (!canRead()) throw new Error('托管授权已变更')
@@ -48,16 +57,26 @@ export default function createFeature(runtime: FeatureRuntime) {
         }
       }, 'maa.stage.options': input => stageOptions(input.server) }, { 'maa.native.open': async (input, actor, isCurrent) => {
         if (actor?.role !== 'admin') throw new Error('请使用管理员账号打开后端桌面窗口')
-        const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
-        const account = typeof input.accountId === 'string' && scripts.getAccount(input.accountId)
-        if (!script || script.adapter !== 'maa' || script.adapterConfig?.mode !== 'native' || !account || account.scriptId !== script.id) throw new Error('请选择原生模式托管下的已保存账号')
-        const command = await nativeProgram(script.adapterConfig.guiCommand)
+        const { script, account } = nativeAccount(input)
+        const command = await nativeProgram(script.adapterConfig?.guiCommand)
         if (isCurrent?.() === false) throw new Error('授权已变更')
         const runner = scope.get('mas.runner') as Runner
         const release = runner.claimInstallation(dirname(command))
-        try { await openNativeAccount(profileRoot, script, account.id, input.seed, release, isCurrent) }
+        try {
+          const backups = await openNativeAccount(profileRoot, script, account.id, input.seed, release, isCurrent)
+          return { backups, message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
+        }
         catch (error) { release(); throw error }
-        return { message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
+      }, 'maa.native.restore': async (input, actor, isCurrent) => {
+        if (actor?.role !== 'admin') throw new Error('请使用管理员账号恢复原生配置')
+        const { script, account } = nativeAccount(input)
+        const command = await nativeProgram(script.adapterConfig?.guiCommand)
+        if (isCurrent?.() === false) throw new Error('授权已变更')
+        const runner = scope.get('mas.runner') as Runner
+        const release = runner.claimInstallation(dirname(command))
+        try {
+          return { backups: await restoreNativeAccount(profileRoot, script, account.id, input.backupId, isCurrent) }
+        } finally { release() }
       } }, {
         queries: { 'maa.stage.options': {}, 'maa.task.settings': input => {
           if (typeof input.scriptId !== 'string' || !/^[\w-]+$/u.test(input.scriptId)) return

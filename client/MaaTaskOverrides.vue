@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ElAlert, ElButton, ElInput, ElInputNumber, ElOption, ElSelect, ElSwitch } from 'element-plus'
+import { ElAlert, ElButton, ElInput, ElInputNumber, ElMessageBox, ElOption, ElSelect, ElSwitch } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 import { act, errorMessage, query, type FieldValue, type Option } from '@auto-mas/plugin-sdk/web/api'
 
 type TaskField = { key: string; label: string; kind: 'boolean' | 'number' | 'text' | 'select'; value: FieldValue; min?: number; max?: number; options?: Option[] }
 type Task = { key: string; label: string; fields: TaskField[]; note?: string }
-type TaskSettings = { native?: boolean; configured?: boolean; canOpen?: boolean; tasks: Task[]; legacy?: boolean; stageServer?: string }
+type Backup = { id: string; createdAt: number }
+type TaskSettings = { native?: boolean; configured?: boolean; canOpen?: boolean; backups?: Backup[]; tasks: Task[]; legacy?: boolean; stageServer?: string }
 type Settings = Record<string, Record<string, FieldValue>>
 
 const props = defineProps<{ scriptId: string; accountId?: string; businessOnly?: boolean; modelValue?: string }>()
@@ -68,10 +69,12 @@ function readSettings(value?: string): Settings | null {
 }
 
 const notice = ref('')
+const selectedBackup = ref('')
 watch(() => [props.scriptId, props.accountId, props.businessOnly] as const, async ([scriptId, accountId, businessOnly], _, onCleanup) => {
   const request = new AbortController()
   onCleanup(() => request.abort())
   notice.value = ''
+  selectedBackup.value = ''
   settings.value = undefined
   error.value = ''
   loading.value = true
@@ -98,12 +101,43 @@ async function openMaa(seed: 'installed' | 'blank') {
   opening.value = true
   notice.value = error.value = ''
   try {
-    const result = await act('maa.native.open', { scriptId: props.scriptId, accountId: props.accountId, seed }) as { message: string }
+    const result = await act('maa.native.open', { scriptId: props.scriptId, accountId: props.accountId, seed }) as { message: string; backups: Backup[] }
     if (settings.value !== current || !current) return
     current.configured = true
+    current.backups = result.backups
+    selectedBackup.value = ''
     notice.value = result.message
   } catch (cause) { if (settings.value === current) error.value = errorMessage(cause) }
   finally { opening.value = false }
+}
+
+const restoring = ref(false)
+const backupDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
+async function restoreBackup() {
+  const current = settings.value
+  const { scriptId, accountId } = props
+  const backupId = selectedBackup.value
+  if (!accountId || !backupId || !current?.canOpen || opening.value || restoring.value) return
+  restoring.value = true
+  try {
+    await ElMessageBox.confirm('当前配置会先保存为备份。请关闭 MAA 窗口后恢复。', '恢复 MAA 配置', {
+      confirmButtonText: '恢复', cancelButtonText: '取消', type: 'warning',
+    })
+  } catch {
+    restoring.value = false
+    return
+  }
+  try {
+    if (settings.value !== current) return
+    notice.value = error.value = ''
+    const result = await act('maa.native.restore', { scriptId, accountId, backupId }) as { backups: Backup[] }
+    if (settings.value !== current) return
+    current.backups = result.backups
+    selectedBackup.value = ''
+    notice.value = '已恢复原生 MAA 配置。'
+  } catch (cause) {
+    if (settings.value === current) error.value = errorMessage(cause)
+  } finally { restoring.value = false }
 }
 
 function fieldValue(task: Task, field: TaskField) {
@@ -128,10 +162,16 @@ function updateField(task: Task, field: TaskField, value: unknown) {
       <p v-if="!accountId">先保存账号，再打开 MAA 配置。</p>
       <template v-else-if="settings.canOpen">
         <div class="maa-native-actions">
-          <ElButton :disabled="opening" @click="openMaa('blank')">{{ settings.configured ? '用 MAA 编辑' : '用 MAA 编辑（新建空白配置）' }}</ElButton>
+          <ElButton :disabled="opening || restoring" @click="openMaa('blank')">{{ settings.configured ? '用 MAA 编辑' : '用 MAA 编辑（新建空白配置）' }}</ElButton>
           <ElButton v-if="!settings.configured" :disabled="opening" @click="openMaa('installed')">从安装目录配置开始</ElButton>
         </div>
         <small>在后端 Windows 桌面编辑。退出 MAA 后，下次托管使用此账号的配置。</small>
+        <div v-if="settings.backups?.length" class="maa-backups">
+          <ElSelect v-model="selectedBackup" aria-label="MAA 配置备份" placeholder="选择备份时间" :disabled="opening || restoring">
+            <ElOption v-for="point in settings.backups" :key="point.id" :value="point.id" :label="backupDate.format(point.createdAt)" />
+          </ElSelect>
+          <ElButton :disabled="!selectedBackup || opening" :loading="restoring" @click="restoreBackup">恢复配置</ElButton>
+        </div>
       </template>
       <p v-else>原生配置由托管管理员维护。</p>
       <p v-if="notice" role="status">{{ notice }}</p>
@@ -179,6 +219,8 @@ function updateField(task: Task, field: TaskField, value: unknown) {
 .maa-settings { display: grid; gap: 8px; width: 100%; }
 .maa-native-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .maa-native-actions :deep(.el-button) { margin: 0; }
+.maa-backups { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.maa-backups :deep(.el-select) { width: min(15rem, 100%); }
 .maa-settings-hint { color: var(--mas-muted); font-size: 12px; margin: 0; }
 .maa-task-list { border: 1px solid var(--mas-border); border-radius: 8px; }
 .maa-task { padding: 8px 12px; }
