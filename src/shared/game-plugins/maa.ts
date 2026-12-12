@@ -313,6 +313,10 @@ function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' 
   return {}
 }
 
+const programSection = '执行程序'
+const cliSection = 'maa-cli 选项'
+const taskSection = 'MAA 任务'
+
 const spec: Omit<AdapterSpec, 'run'> = {
   id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
   parseTaskLog: parseMaaTaskLog,
@@ -324,17 +328,24 @@ const spec: Omit<AdapterSpec, 'run'> = {
   hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
   scriptFields: [
-    { key: 'mode', label: '执行模式', kind: 'select', default: 'cli', options: [{ value: 'cli', label: 'maa-cli' }, { value: 'native', label: 'MAA.exe（原生窗口）' }] },
-    { key: 'guiCommand', label: '图形版 MAA.exe', kind: 'hostpath', visibleWhen: { key: 'mode', equals: 'native' }, hint: '保存托管后，在账号编辑页点击「用 MAA 编辑」。' },
-    { key: 'command', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath' },
-    { key: 'configRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true },
-    { key: 'dataRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, hint: '选择包含 lib 和 resource 的目录。' },
-    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）' },
+    { key: 'mode', label: '执行模式', kind: 'select', default: 'cli', section: programSection, options: [{ value: 'cli', label: 'maa-cli' }, { value: 'native', label: 'MAA.exe（原生窗口）' }] },
+    { key: 'guiCommand', label: '图形版 MAA.exe', kind: 'hostpath', section: programSection, visibleWhen: { key: 'mode', equals: 'native' }, hint: '保存托管后，在账号编辑页点击「用 MAA 编辑」。' },
+    { key: 'command', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath', section: programSection },
+    { key: 'configRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, section: cliSection },
+    { key: 'dataRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, section: cliSection, hint: '选择包含 lib 和 resource 的目录。' },
+    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）', section: cliSection },
+  ],
+  scriptSections: [
+    { title: programSection, description: '选择 maa-cli 或图形版 MAA 及其程序位置。' },
+    { title: cliSection, description: 'maa-cli 的配置、数据目录和设备配置，留空使用默认位置。', collapsed: true },
   ],
   accountFields: [
-    { key: 'loginAccount', label: '登录账号', hint: '填写已登录账号的唯一识别值或尾号，运行时自动切换。' },
-    profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'),
-    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'maa-task-settings' },
+    { key: 'loginAccount', label: '登录账号', section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
+    { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), section: '运行设备' },
+    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'maa-task-settings', section: taskSection },
+  ],
+  accountSections: [
+    { title: taskSection, description: '这个账号要执行的 MAA 任务及其参数。' },
   ],
   prepare: async (input, previous) => {
     const mode = input.mode ?? previous?.mode ?? 'cli'
