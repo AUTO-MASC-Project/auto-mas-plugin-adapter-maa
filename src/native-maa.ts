@@ -7,6 +7,7 @@ import { listConfigBackups, restoreConfigBackup, snapshotConfig } from './native
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
+import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
 
 export async function nativeProgram(value: unknown) {
@@ -208,15 +209,36 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
     mounted = true
     await rename(join(temp, 'config'), config)
     let completed = false
+    const seen: string[] = []
+    let sixStar = false
+    const login = (script as { loginAccount?: unknown }).loginAccount
+    // The GUI log is shown so the timeline and result work, but the login selector and local paths stay private.
+    const clean = (line: string) => {
+      let text = typeof login === 'string' && login ? line.replaceAll(login, '[已隐藏账号]') : line
+      text = text.replace(/[A-Za-z]:\\[^\s"'<>|]+/gu, '[路径]')
+      return text
+    }
     await runObservedProcess({ ...script, command: join(editor, 'MAA.exe'), cwd: editor, args: [] },
-      { ...options, log: () => {} }, { directory: join(editor, 'debug'), filenames: /^gui\.log$/i }, {
+      { ...options, log: line => {
+        const text = clean(line)
+        if (seen.length < 1000) seen.push(text)
+        if (!sixStar && isSixStarLine(text)) {
+          sixStar = true
+          options.notice?.({ key: 'six-star', title: '喜报：公招出六星', text: '本次自动代理的公开招募出现了六星干员。' })
+        }
+        options.log(text)
+      } }, { directory: join(editor, 'debug'), filenames: /^gui\.log$/i }, {
         get complete() { return completed },
         consume(line, source) {
           if (source === 'file' && /任务已全部完成|任務已全部完成|All (?:task\(s\)|tasks) (?:have been )?completed|모든 작업을 완료|(?:すべて|全て)のタスクが完了/i.test(line)) completed = true
         },
         finish(error) {
-          if (error) throw error
-          if (!completed) throw new Error('MAA 已退出，但原生日志未确认任务全部完成')
+          const reason = maaFailureReason(seen)
+          if (error) {
+            if (reason && error instanceof Error && !error.message.includes(reason)) error.message = `${error.message}（${reason}）`
+            throw error
+          }
+          if (!completed) throw new Error(`MAA 已退出，但原生日志未确认任务全部完成${reason ? `（${reason}）` : ''}`)
           options.log('原生 MAA 任务已全部完成')
         },
       })

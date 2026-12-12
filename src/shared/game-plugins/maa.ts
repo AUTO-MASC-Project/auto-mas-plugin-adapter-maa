@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, normalize } fr
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
 import { parseMaaTaskLog } from '../../task-progress.ts'
+import { createMaaObserver, isSixStarLine, maaFailureReason } from '../../maa-log.ts'
 import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
 import type { NativeProfileRoot } from '../../native-profiles.ts'
 import type { AdapterSpec } from '@auto-mas/plugin-sdk/server/adapters'
@@ -15,7 +16,7 @@ import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 import { configName, existingPath, optionalText } from './native.ts'
 import { profileOption, profilesIn } from './profile-options.ts'
 import { applyMaaOverrides } from './maa-task-settings.ts'
-import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
+import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, migrateLegacyMaaSettings, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
 import { nativeProgram, runNative, validateNative } from '../../native-maa.ts'
 
@@ -267,18 +268,58 @@ async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, script
     await writeFile(path, JSON.stringify(task), { mode: 0o600, signal: options.signal })
     const args = [...run.args]
     args[1] = path
-    await runProcess({ ...launch, args }, loginAccount
-      ? { ...options, log: line => options.log(line.replaceAll(loginAccount, '[已隐藏账号]')) }
-      : options)
+    const seen: string[] = []
+    let sixStar = false
+    const log = (line: string) => {
+      const text = loginAccount ? line.replaceAll(loginAccount, '[已隐藏账号]') : line
+      if (seen.length < 1000) seen.push(text)
+      if (!sixStar && isSixStarLine(text)) {
+        sixStar = true
+        options.notice?.({ key: 'six-star', title: '喜报：公招出六星', text: '本次自动代理的公开招募出现了六星干员。' })
+      }
+      options.log(text)
+    }
+    try {
+      await runProcess({ ...launch, args }, { ...options, log })
+    } catch (error) {
+      options.signal.throwIfAborted()
+      const reason = maaFailureReason(seen)
+      if (reason && error instanceof Error && !error.message.includes(reason)) error.message = `${error.message}（${reason}）`
+      throw error
+    }
   } finally {
     await rm(path, { force: true })
     await rmdir(directory)
   }
 }
 
+function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' | 'account'): Input {
+  const { type, config } = legacy
+  if (type === 'MaaConfig' && scope === 'script') {
+    // The original always drove the Windows GUI from its install directory.
+    const path = optionalText(record(config.Info) ?? {}, 'Path')
+    return path && isAbsolute(path) ? { mode: 'native', guiCommand: join(path, 'MAA.exe') } : {}
+  }
+  if (type === 'MaaUserConfig' && scope === 'account') {
+    const info = record(config.Info) ?? {}
+    const login = optionalText(info, 'Id')
+    const server = optionalText(info, 'Server') || 'Official'
+    // The original keeps full phone numbers; the official client is selected by a masked form.
+    const loginAccount = !login || login.includes('[redacted]') ? ''
+      : server === 'Official' && /^\d{11}$/u.test(login) ? `${login.slice(0, 3)}****${login.slice(-4)}` : login
+    const taskSettings = migrateLegacyMaaSettings(config)
+    return { ...(loginAccount ? { loginAccount } : {}), ...(taskSettings ? { taskSettings } : {}) }
+  }
+  return {}
+}
+
 const spec: Omit<AdapterSpec, 'run'> = {
   id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
   parseTaskLog: parseMaaTaskLog,
+  // The original defaults: RunTimesLimit 3 and a 10 minute idle limit for the daily phase.
+  runDefaults: { attempts: 3, idleMinutes: 10 },
+  observeLog: () => createMaaObserver(),
+  fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
   hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],

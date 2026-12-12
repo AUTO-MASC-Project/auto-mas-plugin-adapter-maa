@@ -9,6 +9,8 @@ type Field = {
   min?: number
   max?: number
   options?: { label: string; value: string | number }[]
+  /** Not a MAA parameter: expands into additional tasks and exists only for tasks MASC builds itself. */
+  extra?: boolean
 }
 type FieldSpec = Field & { legacyValue?: Value }
 type TaskKey = 'StartUp' | 'Fight' | 'Infrast' | 'Recruit' | 'Mall' | 'Award'
@@ -31,12 +33,19 @@ const client: FieldSpec = {
 const stageField: FieldSpec = { key: 'stage', label: '关卡（留空使用当前或上次关卡）', kind: 'text', value: '' }
 const medicineField: FieldSpec = { key: 'medicine', label: '理智药上限', kind: 'number', value: 0, min: 0, max: 9999 }
 const seriesField: FieldSpec = { key: 'series', label: '连战倍率（−1 保持，0 自动）', kind: 'number', value: 1, min: -1, max: 10 }
+const annihilationOptions = [
+  { label: '不使用剿灭', value: 'Close' }, { label: '剿灭', value: 'Annihilation' },
+  { label: '龙门市区', value: 'LungmenDowntown@Annihilation' }, { label: '龙门外环', value: 'LungmenOutskirts@Annihilation' },
+  { label: '切尔诺伯格', value: 'Chernobog@Annihilation' },
+]
 const taskSpecs: TaskSpec[] = [
   { key: 'StartUp', label: '开始唤醒', fields: [enable, client,
     { key: 'start_game_enabled', label: '自动启动游戏', kind: 'boolean', value: true, legacyValue: false },
   ] },
   { key: 'Fight', label: '理智作战', fields: [enable, stageField, medicineField, seriesField,
     { key: 'times', label: '作战次数上限', kind: 'number', value: 1, legacyValue: 2147483647, min: 0, max: 2147483647 },
+    { key: 'remain_stage', label: '剩余理智关卡（作战后追加一次，留空不使用）', kind: 'text', value: '', extra: true },
+    { key: 'annihilation', label: '剿灭作战（先于日常作战执行）', kind: 'select', value: 'Close', extra: true, options: annihilationOptions },
   ] },
   { key: 'Infrast', label: '基建换班', fields: [enable,
     { key: 'mode', label: '换班模式', kind: 'select', value: 0, options: [
@@ -197,6 +206,12 @@ export function migrateLegacyMaaSettings(raw: unknown): string | undefined {
       if (valid(medicineField, medicine)) fight.medicine = medicine
       if (valid(seriesField, series)) fight.series = series
     }
+    const remain = typeof stage.Stage_Remain === 'string' ? stage.Stage_Remain.trim() : ''
+    if (valid(stageField, remain) && remain && remain !== '-' && remain !== '*') fight.remain_stage = remain
+    const annihilation = info.Annihilation ?? task.Annihilation
+    if (typeof annihilation === 'string' && annihilation !== 'Close' && annihilationOptions.some(option => option.value === annihilation)) {
+      fight.annihilation = annihilation
+    }
     // Do not turn a missing stage or unresolved plan into a run of the last played stage.
     if (task.IfFight === false || (task.IfFight === true && fight.stage !== undefined)) fight.enable = task.IfFight
     if (Object.keys(fight).length) settings.Fight = fight
@@ -262,7 +277,7 @@ function legacyRows(base: Input): LegacyRow[] {
     }
     for (const field of spec.fields) {
       // The existing document and resource configuration select the client.
-      if (field === client) continue
+      if (field === client || field.extra) continue
       if (spec.key === 'Infrast' && params.mode === 10000 && ['mode', 'drones'].includes(field.key)) {
         view.note = '原任务的自定义排班模式和无人机设置保持原样。'
         continue
@@ -295,7 +310,8 @@ export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tas
 }
 
 function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
-  const params: Input = { ...Object.fromEntries(spec.fields.map(field => [field.key, field.value])), ...patch }
+  const params: Input = { ...Object.fromEntries(spec.fields.filter(field => !field.extra).map(field => [field.key, field.value])), ...patch }
+  for (const field of spec.fields) if (field.extra) delete params[field.key]
   switch (spec.key) {
     case 'StartUp':
       params.enable = true
@@ -329,8 +345,25 @@ export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input 
     if (stored.Fight?.enable === true) checkSeries(stored.Fight.series, seriesLimit(clientType))
     return {
       client_type: clientType,
-      tasks: taskSpecs.filter(spec => spec.key === 'StartUp' || stored[spec.key]?.enable === true)
-        .map(spec => newTask(spec, stored[spec.key], clientType)),
+      tasks: taskSpecs.flatMap(spec => {
+        const patch = stored[spec.key]
+        if (spec.key === 'StartUp') return [newTask(spec, patch, clientType)]
+        const list: ReturnType<typeof newTask>[] = []
+        if (spec.key === 'Fight') {
+          const annihilation = patch?.annihilation
+          if (typeof annihilation === 'string' && annihilation !== 'Close') {
+            // MAA ends the stage by itself once the weekly reward is complete.
+            list.push({ type: 'Fight', params: { stage: annihilation, medicine: 0, series: 1, times: 2147483647, stone: 0 } })
+          }
+        }
+        if (patch?.enable !== true) return list
+        list.push(newTask(spec, patch, clientType))
+        const remain = spec.key === 'Fight' ? patch.remain_stage : undefined
+        if (typeof remain === 'string' && remain.trim() && remain.trim() !== '-') {
+          list.push({ type: 'Fight', params: { stage: remain.trim(), medicine: 0, series: 0, times: 2147483647, stone: 0 } })
+        }
+        return list
+      }),
     }
   }
 
