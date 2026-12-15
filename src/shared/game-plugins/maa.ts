@@ -18,7 +18,7 @@ import { profileOption, profilesIn } from '@auto-mas/plugin-sdk/server/profile-o
 import { applyMaaOverrides } from './maa-task-settings.ts'
 import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, migrateLegacyMaaSettings, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
-import { nativeProgram, runNative, validateNative } from '../../native-maa.ts'
+import { nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
 
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
 const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
@@ -49,11 +49,10 @@ async function cliDirectories(files: PluginFiles, dataRoot?: string) {
   return { MAA_STATE_DIR: state, MAA_CACHE_DIR: cache }
 }
 
-function launchMaa(config: Input, account: Input, task: string) {
+function launchMaa(config: Input, account: Input, task: string, address?: string) {
   const profile = optionalText(account, 'profile') || optionalText(config, 'profile')
   const args = ['run', task, '--batch']
   if (profile) args.push('--profile', configName(profile, '设备配置'))
-  const address = optionalText(config, 'address')
   if (address) {
     if (!/^[\w.:[\]-]{1,256}$/u.test(address) || address.startsWith('-')) throw new Error('MAA 的 ADB 设备地址或序列号无效')
     args.push('--addr', address)
@@ -214,13 +213,13 @@ export async function maaTaskSettings(files: PluginFiles, script: Script, select
   return { ...describeManagedMaaTasks(settings, base), ...(base && settings === undefined ? { legacy: true } : {}) }
 }
 
-async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal) {
+async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal, address?: string) {
   signal?.throwIfAborted()
   const account = record(script.accountConfig) ?? {}
   const config = record(script.adapterConfig) ?? {}
   const settings = account.taskSettings
   const legacyName = settings === undefined ? legacyTaskName(config, account) : undefined
-  const launch = launchMaa({ ...config, address: config.address || script.address }, account, '')
+  const launch = launchMaa(config, account, '', address)
   const command = await commandPath(launch.command)
   const cwd = script.cwd ? await existingPath(script.cwd, 'MAA 工作目录', true) : undefined
   const env = launch.env
@@ -258,7 +257,7 @@ async function validateMaaRun(files: PluginFiles, profileRoot: NativeProfileRoot
 
 async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, script: Script, options: RunOptions) {
   if (record(script.adapterConfig)?.mode === 'native') return runNative(profileRoot, script, options)
-  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal)
+  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target))
   // maa-cli emits task progress at Info, above its default Warn filter.
   const directories = await cliDirectories(files, run.env?.MAA_DATA_DIR)
   const launch = { ...script, ...run, env: { ...script.env, ...run.env, ...directories, MAA_LOG: 'info' } }
@@ -326,6 +325,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   observeLog: () => createMaaObserver(),
   fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
+  targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }] },
   exceptions: [{
     kind: 'ui.editor',
     summary: 'MAA 任务配置由插件自带的编辑器编辑',

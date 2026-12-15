@@ -6,9 +6,14 @@ import { migratedInstallationStamp, type NativeProfileRoot } from './native-prof
 import { listConfigBackups, restoreConfigBackup, snapshotConfig } from './native-config-backups.ts'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
-import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
+import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
+
+/** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
+export function targetSerial(target: RunTarget | undefined) {
+  return target?.kind === 'emulator' ? target.adb.serial : undefined
+}
 
 export async function nativeProgram(value: unknown) {
   if (process.platform !== 'win32') throw new Error('MAA 原生窗口需要 Windows 桌面')
@@ -53,7 +58,7 @@ async function saveJson(path: string, value: unknown) {
 }
 
 // Older WPF versions keep the task queue in gui.new.json and the launch flags as strings in gui.json.
-async function configureWindow(directory: string, run?: Script) {
+async function configureWindow(directory: string, run?: Script, address?: string) {
   const config = join(directory, 'config')
   const modern = join(config, 'gui.new.json')
   const legacy = join(config, 'gui.json')
@@ -68,7 +73,7 @@ async function configureWindow(directory: string, run?: Script) {
       if (run) {
         selected['Start.StartGame'] = 'True'
         selected['MainFunction.PostActions'] = '8'
-        if (run.address) Object.assign(selected, { 'Connect.Address': run.address, 'Connect.AutoDetect': 'False', 'Connect.AlwaysAutoDetect': 'False' })
+        if (address) Object.assign(selected, { 'Connect.Address': address, 'Connect.AutoDetect': 'False', 'Connect.AlwaysAutoDetect': 'False' })
       }
     }
     const global = doc.Global ??= {}
@@ -88,7 +93,7 @@ async function configureWindow(directory: string, run?: Script) {
     if (!Array.isArray(tasks) || !tasks.some(task => task && task.IsEnable !== false)) throw new Error('请在原生窗口中启用至少一项任务并保存')
     Object.assign(gui.RuntimeSettings ??= {}, { StartGame: true })
     gui.PostActions = 8 // ExitSelf
-    if (run.address) Object.assign(gui.ConnectSettings ??= {}, { Address: run.address, AutoDetect: false, AlwaysAutoDetect: false })
+    if (address) Object.assign(gui.ConnectSettings ??= {}, { Address: address, AutoDetect: false, AlwaysAutoDetect: false })
     if (run.loginAccount) {
       const startup = tasks.find(task => task?.TaskType === 'StartUp' && task.IsEnable !== false)
       if (!startup) throw new Error('指定登录账号时，请在原生配置启用开始唤醒任务')
@@ -203,7 +208,7 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
   let mounted = false
   try {
     await copyTree(config, join(temp, 'config'))
-    await configureWindow(temp, script)
+    await configureWindow(temp, script, targetSerial(options.target))
     options.signal.throwIfAborted()
     await rename(config, join(root, 'saved-config'))
     mounted = true
