@@ -319,6 +319,7 @@ const taskSection = 'MAA 任务'
 
 const spec: Omit<AdapterSpec, 'run'> = {
   id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
+  isolation: { mode: 'copy' },
   parseTaskLog: parseMaaTaskLog,
   // The original defaults: RunTimesLimit 3 and a 10 minute idle limit for the daily phase.
   runDefaults: { attempts: 3, idleMinutes: 10 },
