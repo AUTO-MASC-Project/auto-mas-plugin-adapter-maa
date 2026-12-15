@@ -22,12 +22,3 @@ async function buildDirectory(source, output) {
 await rm(dist, { recursive: true, force: true })
 await buildDirectory(join(root, 'src'), dist)
 await cp(join(root, 'LICENSE'), join(dist, 'LICENSE'))
-
-const client = 'maa-task-settings'
-const { build: viteBuild } = await import('vite')
-const { default: vue } = await import('@vitejs/plugin-vue')
-await viteBuild({ root, base: './', configFile: false, logLevel: 'warn', publicDir: false, plugins: [vue()],
-  define: { 'process.env.NODE_ENV': JSON.stringify('production') }, build: {
-    emptyOutDir: true, outDir: join(dist, 'client'), license: { fileName: 'THIRD-PARTY-LICENSES.md' },
-    lib: { entry: join(root, 'client', client + '.ts'), formats: ['es'], fileName: () => client + '.js', cssFileName: 'style' },
-  } })

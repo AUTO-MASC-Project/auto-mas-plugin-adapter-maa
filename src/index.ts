@@ -2,13 +2,15 @@ import { adapterFeature } from '@auto-mas/plugin-sdk/server/adapters'
 import type { AccessService } from '@auto-mas/plugin-sdk/server/access'
 import type { FeatureRuntime } from '@auto-mas/plugin-sdk/server/features'
 import { createMaa, maaProfiles, maaTaskSettings } from './shared/game-plugins/maa.ts'
-import { scopedProfileOptions } from './shared/game-plugins/profile-options.ts'
+import { scopedProfileOptions } from '@auto-mas/plugin-sdk/server/profile-options'
+import { mergeHostedMaaSettings, readHostedMaaSettings } from './shared/game-plugins/maa-managed-tasks.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
 import { nativeAccountStatus, nativeProgram, openNativeAccount, restoreNativeAccount } from './native-maa.ts'
 import { createNativeProfileRoot } from './native-profiles.ts'
 import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createStageOptions } from './stage-options.ts'
 
 export default function createFeature(runtime: FeatureRuntime) {
@@ -21,6 +23,10 @@ export default function createFeature(runtime: FeatureRuntime) {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
       const stageOptions = createStageOptions()
+      ui.fieldEditor(scope, 'maa-task-settings', {
+        root: fileURLToPath(new URL('./client/', import.meta.url)), entry: 'maa-task-settings.js', access: {},
+        hosted: { read: readHostedMaaSettings, merge: mergeHostedMaaSettings },
+      })
       const nativeAccount = (input: Record<string, unknown>) => {
         const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
         const account = typeof input.accountId === 'string' && scripts.getAccount(input.accountId)

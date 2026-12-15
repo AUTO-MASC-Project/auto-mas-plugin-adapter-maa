@@ -14,7 +14,7 @@ import { runProcess, type Account, type Script } from '@auto-mas/plugin-sdk/serv
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 import { configName, existingPath, optionalText } from './native.ts'
-import { profileOption, profilesIn } from './profile-options.ts'
+import { profileOption, profilesIn } from '@auto-mas/plugin-sdk/server/profile-options'
 import { applyMaaOverrides } from './maa-task-settings.ts'
 import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, migrateLegacyMaaSettings, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
@@ -326,6 +326,12 @@ const spec: Omit<AdapterSpec, 'run'> = {
   observeLog: () => createMaaObserver(),
   fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
+  exceptions: [{
+    kind: 'ui.editor',
+    summary: 'MAA 任务配置由插件自带的编辑器编辑',
+    reason: '按任务分组的覆盖项、随区服变化的连战倍率上限，以及原生模式下在后端打开 MAA 和按时间恢复备份，无法用声明式字段表达',
+    scope: ['taskSettings'],
+  }],
   hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
   scriptFields: [
@@ -334,7 +340,8 @@ const spec: Omit<AdapterSpec, 'run'> = {
     { key: 'command', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath', section: programSection },
     { key: 'configRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, section: cliSection },
     { key: 'dataRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, section: cliSection, hint: '选择包含 lib 和 resource 的目录。' },
-    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）', section: cliSection },
+    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）', section: cliSection,
+      pattern: '(?!-)[^/\\\\:*?"<>|]*[^/\\\\:*?"<>|.]', patternHint: '不能以 - 开头或以 . 结尾，不能含 / \\ : * ? " < > |' },
   ],
   scriptSections: [
     { title: programSection, description: '选择 maa-cli 或图形版 MAA 及其程序位置。' },
@@ -343,7 +350,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   accountFields: [
     { key: 'loginAccount', label: '登录账号', section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
     { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), section: '运行设备' },
-    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'maa-task-settings', section: taskSection },
+    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'textarea', editor: 'maa-task-settings', maxLength: 16 * 1024, section: taskSection },
   ],
   accountSections: [
     { title: taskSection, description: '这个账号要执行的 MAA 任务及其参数。' },
