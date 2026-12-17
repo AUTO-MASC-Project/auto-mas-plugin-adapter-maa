@@ -41,25 +41,10 @@ export function mount(element, initialContext) {
   let disposed = false
 
   const draft = () => readSettings(modelValue)
-  // Fight fields drawn as selects over the `maa.stages` option source, with the value that leaves each one empty.
-  const stageFields = { stage: '使用当前或上次关卡', remain_stage: '不使用' }
-  const isStageField = (task, field) => task.key === 'Fight' && Object.hasOwn(stageFields, field.key)
 
   function fieldValue(task, field) {
     const values = draft()?.[task.key]
     return values && Object.hasOwn(values, field.key) ? values[field.key] : field.value
-  }
-
-  function currentStageServer() {
-    if (!settings?.tasks.some(task => task.fields.some(field => isStageField(task, field)))) return undefined
-    return String(draft()?.StartUp?.client_type ?? settings.stageServer ?? 'Official')
-  }
-
-  function fieldMaximum(field) {
-    const editsClient = settings?.tasks.some(task => task.key === 'StartUp' && task.fields.some(item => item.key === 'client_type'))
-    const server = currentStageServer()
-    if (field.key !== 'series' || !editsClient || !server) return field.max
-    return ['Official', 'Bilibili'].includes(server) ? 10 : 6
   }
 
   async function load() {
@@ -114,20 +99,18 @@ export function mount(element, initialContext) {
   function taskFields(task) {
     return task.fields.flatMap(field => {
       if (field.kind === 'boolean') return [{ key: field.key, label: field.label, kind: 'boolean' }]
-      if (field.kind === 'number') return [{ key: field.key, label: field.label, kind: 'number', min: field.min, max: fieldMaximum(field) }]
+      if (field.kind === 'number') return [{ key: field.key, label: field.label, kind: 'number', min: field.min, max: field.max }]
       if (field.kind === 'select') return [{ key: field.key, label: field.label, kind: 'text', options: field.options ?? [] }]
-      if (isStageField(task, field)) {
-        return [{ key: field.key, label: field.label, kind: 'select', source: 'maa.stages', sourceValues: { server: currentStageServer() },
-          allowCustom: true, options: [{ label: stageFields[field.key], value: '' }], hint: '可选择列表中的关卡，或直接输入关卡码。' }]
-      }
-      return [{ key: field.key, label: field.label, kind: 'text', maxLength: 128 }]
+      return []
     })
   }
 
   function taskBlock(task) {
     const enable = task.fields.find(field => field.key === 'enable' && field.kind === 'boolean')
     const state = enable ? fieldValue(task, enable) === true ? '已启用' : '未启用' : undefined
-    const description = [state, task.note].filter(Boolean).join(' · ')
+    // Stage, sanity potions, series, remaining sanity and annihilation are account fields that plans can change per day.
+    const fight = task.key === 'Fight' ? '关卡与消耗在「理智作战」分组中设置' : undefined
+    const description = [state, task.note, fight].filter(Boolean).join(' · ')
     const values = Object.fromEntries(task.fields.map(field => [field.key, fieldValue(task, field)]))
     return {
       type: 'fields', title: task.label, ...(description ? { description } : {}), disabled: draft() === null,

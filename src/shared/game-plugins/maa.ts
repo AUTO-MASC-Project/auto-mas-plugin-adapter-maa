@@ -16,9 +16,14 @@ import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 import { configName, existingPath, optionalText } from './native.ts'
 import { profileOption, profileSource } from '@auto-mas/plugin-sdk/server/profile-options'
 import type { OptionContext, OptionSourceSpec } from '@auto-mas/plugin-sdk/server/option-sources'
-import type { FieldOption } from '@auto-mas/plugin-sdk/server/fields'
+import type { FieldOption, OptionResult } from '@auto-mas/plugin-sdk/server/fields'
 import { applyMaaOverrides } from './maa-task-settings.ts'
-import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, migrateLegacyMaaSettings, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
+import {
+  compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaFightKeys, maaGameClock, maaPlanFromLegacy, maaTaskTags,
+  migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, type MaaFight,
+} from './maa-managed-tasks.ts'
+import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
+import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
 
 import { nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
 
@@ -110,23 +115,13 @@ function maaProfileDirectory(files: PluginFiles) {
 }
 
 const stageFeed = 'https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json'
-const activityGroup = '活动关卡'
-const regularGroup = '常驻关卡'
-// MAA publishes no readable list of the regular stages, so they are kept here (option.hardcoded).
-const regularStages: FieldOption[] = ([
-  ['1-7'], ['R8-11'], ['12-17-HARD'],
-  ['LS-6', '作战记录', '每日'], ['CE-6', '龙门币', '二四六日'], ['AP-5', '采购凭证', '一四六日'],
-  ['CA-5', '技巧概要', '二三五日'], ['SK-5', '碳', '一三五六'],
-  ['PR-A-1', '医疗/重装芯片', '一四五日'], ['PR-A-2', '医疗/重装芯片组', '一四五日'],
-  ['PR-B-1', '术师/狙击芯片', '一二五六'], ['PR-B-2', '术师/狙击芯片组', '一二五六'],
-  ['PR-C-1', '先锋/辅助芯片', '三四六日'], ['PR-C-2', '先锋/辅助芯片组', '三四六日'],
-  ['PR-D-1', '近卫/特种芯片', '二三六日'], ['PR-D-2', '近卫/特种芯片组', '二三六日'],
-] as const).map(([value, name, days]: readonly string[]) => ({
-  value: value!, label: name ? `${value} · ${name}` : value!, group: regularGroup, ...days ? { description: `${days}开放` } : {},
-}))
 
-function stageServer(values: Input) {
-  return typeof values.server === 'string' && values.server && values.server !== 'Bilibili' ? values.server : 'Official'
+/** The catalog region of a stage query: `server` (runs), else the client type of the edited or saved account. */
+function stageServer(context: Pick<OptionContext, 'values' | 'account'>) {
+  const { values } = context
+  const server = typeof values.server === 'string' && values.server ? values.server
+    : maaClientType({ ...record(context.account?.accountConfig), ...values.taskSettings !== undefined ? { taskSettings: values.taskSettings } : {} })
+  return server === 'Bilibili' ? 'Official' : server
 }
 
 function activityTime(value: unknown, offset: number) {
@@ -134,45 +129,61 @@ function activityTime(value: unknown, offset: number) {
   return Date.parse(value.replaceAll('/', '-').replace(' ', 'T') + 'Z') - offset * 3_600_000
 }
 
-/** Side-story stages open right now on `server`, read from the MAA cloud catalog. */
+/** Side-story stages of `server` from the MAA cloud catalog; those not open right now are listed as disabled. */
 async function activityStages(context: OptionContext) {
   const catalog = record(await context.fetch.json(stageFeed, { ttlMs: 30 * 60_000 })) ?? {}
   if (!record(record(catalog.Official)?.sideStoryStage)) throw new Error('活动关卡目录无效')
-  const region = record(catalog[stageServer(context.values)])
+  const region = record(catalog[stageServer(context)])
   const entries = record(region?.sideStoryStage)
   if (!entries) {
     context.stale('MAA 云端没有该服务器的活动关卡，仅列出常驻关卡')
     return []
   }
-  const stages = new Map<string, FieldOption>()
+  const open = new Map<string, FieldOption>()
+  const closed = new Map<string, FieldOption>()
   const now = Date.now()
   for (const entry of Object.values(entries)) {
     const { Activity, Stages } = record(entry) ?? {}
     const { UtcStartTime, UtcExpireTime, TimeZone, StageName } = record(Activity) ?? {}
     const offset = typeof TimeZone === 'number' ? TimeZone : 8
-    if (!(activityTime(UtcStartTime, offset) <= now && now < activityTime(UtcExpireTime, offset)) || !Array.isArray(Stages)) continue
+    const start = activityTime(UtcStartTime, offset)
+    const end = activityTime(UtcExpireTime, offset)
+    if (!Array.isArray(Stages) || Number.isNaN(start) || Number.isNaN(end)) continue
+    const active = start <= now && now < end
+    const state = active ? '' : now < start ? '未开始' : '已结束'
+    const name = typeof StageName === 'string' && StageName ? StageName : ''
     for (const stage of Stages) {
       const { Value, Display } = record(stage) ?? {}
-      if (typeof Value !== 'string' || !Value || stages.has(Value)) continue
-      stages.set(Value, { value: Value, label: typeof Display === 'string' && Display ? Display : Value, group: activityGroup,
-        ...typeof StageName === 'string' && StageName ? { description: StageName } : {} })
+      if (typeof Value !== 'string' || !Value || open.has(Value) || (!active && closed.has(Value))) continue
+      const description = [name, state].filter(Boolean).join(' · ')
+      ;(active ? open : closed).set(Value, { value: Value, label: typeof Display === 'string' && Display ? Display : Value, group: activityGroup,
+        ...description ? { description } : {}, ...active ? {} : { disabled: true } })
     }
   }
-  return [...stages.values()]
+  // A rerun of an old stage is open even though its first run ended.
+  return [...open.values(), ...[...closed.values()].filter(option => !open.has(String(option.value)))]
+}
+
+/** Activity stage codes of the catalog mapped to whether they are open now; undefined when the catalog could not be read. */
+export function activityAvailability(result: OptionResult | undefined): ReadonlyMap<string, boolean> | undefined {
+  if (!result || result.state === 'failed' || !result.applicable) return undefined
+  const activities = result.options.filter(option => option.group === activityGroup)
+  if (!activities.length && result.state === 'stale') return undefined
+  return new Map(activities.map(option => [String(option.value), option.disabled !== true]))
 }
 
 const stageSource: OptionSourceSpec = {
   // Stage codes are the same for everyone; the list only depends on the server.
   access: {},
-  cache: { key: context => stageServer(context.values) },
+  cache: { key: context => stageServer(context) },
   cloud: ['api.maa.plus'],
-  fallback: regularStages,
+  fallback: regularStageOptions,
   async resolve(context) {
     const activities = await activityStages(context).catch(error => {
       context.stale(`${error instanceof Error ? error.message : String(error)}，仅列出常驻关卡`)
       return []
     })
-    return [...activities, ...regularStages.filter(stage => !activities.some(activity => activity.value === stage.value))]
+    return [...activities, ...regularStageOptions.filter(stage => !activities.some(activity => activity.value === stage.value))]
   },
 }
 
@@ -259,7 +270,11 @@ async function readLegacyTask(root: string, name: string, account: Input, reader
 async function maaAccountTags(files: PluginFiles, config: Input, account: Input) {
   if (config.mode === 'native') return [{ text: 'MAA 原生', tone: 'info' as const }]
   const name = account.taskSettings === undefined && legacyTaskName(config, account)
-  if (!name) return maaTaskTags(compileManagedMaaTasks(account.taskSettings, record(account.taskBase)))
+  if (!name) {
+    const fight = readMaaFight(account)
+    return maaTaskTags(compileManagedMaaTasks(account.taskSettings, record(account.taskBase), staticMaaFight(fight)),
+      fight.candidates.slice(1).map(candidate => candidate.stage))
+  }
 
   // Listing accounts must not launch maa-cli to locate or convert an external configuration.
   const root = optionalText(config, 'configRoot')
@@ -291,7 +306,41 @@ export async function maaTaskSettings(files: PluginFiles, script: Script, select
   return { ...describeManagedMaaTasks(settings, base), ...(base && settings === undefined ? { legacy: true } : {}) }
 }
 
-async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal, address?: string) {
+/** Reads the MAA stage catalog of a server: the `maa.stages` option source. */
+export type StageCatalog = (server: string) => Promise<OptionResult | undefined>
+
+/**
+ * Today's Fight values: the first of the stage and its alternates open on the run's game day, as the original's StagePlan
+ * (docs/contracts/plans.md §3.2). Open days come from `maa.stages`; codes it does not know are left to MAA.
+ */
+async function todayFight(script: Script, stages: StageCatalog | undefined, log: (line: string) => void): Promise<MaaFight> {
+  const account = record(script.accountConfig) ?? {}
+  const { candidates, ...fight } = readMaaFight(account)
+  const checked = [...candidates.map(candidate => candidate.stage), ...fight.remainStage ? [fight.remainStage] : []]
+  if (!checked.length) return fight
+  const day = script.day ?? gameDay(maaGameClock(account))
+  const activities = checked.every(isRegularStage) ? undefined
+    : activityAvailability(await stages?.(maaClientType(account)).catch(() => undefined))
+  if (!activities && !checked.every(isRegularStage)) log('无法读取活动关卡的开放时间，活动关卡按开放处理')
+  const result: MaaFight = { ...fight }
+  if (candidates.length) {
+    const choice = chooseStage(candidates, day.weekday, activities)
+    result.stage = choice.stage
+    const skipped = choice.skipped.length ? `（${choice.skipped.join('；')}）` : ''
+    log(choice.chosen ? `理智作战：${weekdayName(day.weekday)}使用${choice.chosen.label}「${choice.chosen.stage}」${skipped}`
+      : `理智作战：今天（${weekdayName(day.weekday)}）没有开放的关卡，跳过日常作战${skipped}`)
+  }
+  if (fight.remainStage) {
+    const { open, reason } = stageOpen(fight.remainStage, day.weekday, activities)
+    if (!open) {
+      log(`剩余理智关卡「${fight.remainStage}」${reason}，本次不使用`)
+      delete result.remainStage
+    }
+  }
+  return result
+}
+
+async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal, address?: string, fight?: MaaFight, log?: (line: string) => void) {
   signal?.throwIfAborted()
   const account = record(script.accountConfig) ?? {}
   const config = record(script.adapterConfig) ?? {}
@@ -323,7 +372,11 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
     }
   }
   const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, account, reader) : undefined
-  const task = legacyTask ?? compileManagedMaaTasks(settings, record(account.taskBase))
+  const configured = fight ?? staticMaaFight(readMaaFight(account))
+  if (legacyTask && (configured.stage !== undefined || configured.remainStage || (configured.annihilation ?? 'Close') !== 'Close')) {
+    log?.('账号使用外部 MAA 任务文件，理智作战的关卡、剩余理智关卡和剿灭作战设置不生效')
+  }
+  const task = legacyTask ?? compileManagedMaaTasks(settings, record(account.taskBase), configured, log)
   const loginAccount = optionalText(script, 'loginAccount')
   return { command, args: launch.args, cwd, env, loginAccount, task: loginAccount ? withLoginSelector(task, loginAccount) : task }
 }
@@ -333,9 +386,16 @@ async function validateMaaRun(files: PluginFiles, profileRoot: NativeProfileRoot
   await resolveMaaRun(files, script, signal)
 }
 
-async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, script: Script, options: RunOptions) {
-  if (record(script.adapterConfig)?.mode === 'native') return runNative(profileRoot, script, options)
-  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target))
+async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages: StageCatalog | undefined, script: Script, options: RunOptions) {
+  if (record(script.adapterConfig)?.mode === 'native') {
+    const fight = readMaaFight(record(script.accountConfig) ?? {})
+    if (fight.candidates.length || fight.remainStage || fight.medicine || (fight.annihilation ?? 'Close') !== 'Close' || fight.series !== undefined) {
+      options.log('原生模式下「理智作战」分组的设置不生效，由 MAA 自身的设置决定')
+    }
+    return runNative(profileRoot, script, options)
+  }
+  const fight = await todayFight(script, stages, options.log)
+  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target), fight, options.log)
   // maa-cli emits task progress at Info, above its default Warn filter.
   const directories = await cliDirectories(files, run.env?.MAA_DATA_DIR)
   const launch = { ...script, ...run, env: { ...script.env, ...run.env, ...directories, MAA_LOG: 'info' } }
@@ -384,8 +444,7 @@ function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' 
     // The original keeps full phone numbers; the official client is selected by a masked form.
     const loginAccount = !login || login.includes('[redacted]') ? ''
       : server === 'Official' && /^\d{11}$/u.test(login) ? `${login.slice(0, 3)}****${login.slice(-4)}` : login
-    const taskSettings = migrateLegacyMaaSettings(config)
-    return { ...(loginAccount ? { loginAccount } : {}), ...(taskSettings ? { taskSettings } : {}) }
+    return { ...(loginAccount ? { loginAccount } : {}), ...migrateLegacyMaaAccount(config) }
   }
   return {}
 }
@@ -393,6 +452,7 @@ function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' 
 const programSection = '执行程序'
 const cliSection = 'maa-cli 选项'
 const taskSection = 'MAA 任务'
+const fightSection = '理智作战'
 
 const spec: Omit<AdapterSpec, 'run'> = {
   id: 'maa', title: '明日方舟 · MAA', group: '游戏专项',
@@ -407,7 +467,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   exceptions: [{
     kind: 'ui.editor',
     summary: 'MAA 任务配置由插件自带的编辑器编辑',
-    reason: '按任务分组的覆盖项、随区服变化的连战倍率上限，以及原生模式下在后端打开 MAA 和按时间恢复备份，无法用声明式字段表达',
+    reason: '按任务分组的覆盖项、沿用旧版任务文件时只能覆盖其中可编辑的参数，以及原生模式下在后端打开 MAA 和按时间恢复备份，无法用声明式字段表达',
     scope: ['taskSettings'],
   }, {
     kind: 'option.cloud',
@@ -421,7 +481,11 @@ const spec: Omit<AdapterSpec, 'run'> = {
     scope: ['maa.stages'],
   }],
   hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
-  hostedAccountFields: ['taskSettings'],
+  hostedAccountFields: ['taskSettings', ...maaFightKeys],
+  gameClock: ({ account }) => maaGameClock(account),
+  plans: {
+    fromLegacy: (legacy, scope) => scope === 'plan' && legacy.type === 'MaaPlanConfig' ? maaPlanFromLegacy(legacy.config) : undefined,
+  },
   scriptFields: [
     { key: 'mode', label: '执行模式', kind: 'select', default: 'cli', section: programSection, options: [{ value: 'cli', label: 'maa-cli' }, { value: 'native', label: 'MAA.exe（原生窗口）' }] },
     { key: 'guiCommand', label: '图形版 MAA.exe', kind: 'hostpath', section: programSection, visibleWhen: { key: 'mode', equals: 'native' }, hint: '保存托管后，在账号编辑页点击「用 MAA 编辑」。' },
@@ -439,9 +503,11 @@ const spec: Omit<AdapterSpec, 'run'> = {
     { key: 'loginAccount', label: '登录账号', section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
     { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), section: '运行设备' },
     { key: 'taskSettings', label: 'MAA 任务配置', kind: 'textarea', editor: 'maa-task-settings', maxLength: 16 * 1024, section: taskSection },
+    ...maaFightFields(fightSection),
   ],
   accountSections: [
     { title: taskSection, description: '这个账号要执行的 MAA 任务及其参数。' },
+    { title: fightSection, description: '理智作战的关卡与消耗，可在计划表中按天安排。在「MAA 任务」中启用理智作战后生效；原生模式（MAA.exe）下不生效，由 MAA 自身的设置决定。' },
   ],
   prepare: async (input, previous) => {
     const mode = input.mode ?? previous?.mode ?? 'cli'
@@ -466,7 +532,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   },
 }
 
-export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot): AdapterSpec {
+export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages?: StageCatalog): AdapterSpec {
   return { ...spec,
     optionSources: {
       'maa.profiles': profileSource(maaProfileDirectory(files), fileExtensions),
@@ -474,7 +540,7 @@ export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot): A
     },
     accountTags: (config, account) => maaAccountTags(files, config, account),
     validateRun: (script, signal) => validateMaaRun(files, profileRoot, script, signal),
-    run: (script, options) => runMaa(files, profileRoot, script, options),
+    run: (script, options) => runMaa(files, profileRoot, stages, script, options),
     async prepareAccount(script, input, previous = {}) {
       if (record(script.adapterConfig)?.mode === 'native') return { ...previous }
       const { task, taskOverrides, taskBase, taskSettings } = previous
@@ -482,7 +548,7 @@ export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot): A
       if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }
       const normalized = normalizeManagedMaaSettings(settings)
       const base = taskSettings === undefined ? await legacyTaskForEditor(files, script, previous) : record(taskBase)
-      compileManagedMaaTasks(normalized, base)
+      compileManagedMaaTasks(normalized, base, staticMaaFight(readMaaFight(input)))
       return { ...input, taskSettings: normalized, ...(base ? { taskBase: base } : {}) }
     },
   }

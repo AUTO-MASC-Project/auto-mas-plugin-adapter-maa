@@ -1,16 +1,18 @@
+import type { Field as FormField } from '@auto-mas/plugin-sdk/server/fields'
+import { gameDay, serverClock, type GameClock, type GameDay } from '@auto-mas/plugin-sdk/server/game-clock'
+import { anchorFromOrdinal, type PlanBody, type PlanSlot } from '@auto-mas/plugin-sdk/server/plans'
 import type { Input } from '@auto-mas/plugin-sdk/server/ui'
+import type { StageCandidate } from './maa-stages.ts'
 
 type Value = boolean | number | string
 type Field = {
   key: string
   label: string
-  kind: 'boolean' | 'number' | 'text' | 'select'
+  kind: 'boolean' | 'number' | 'select'
   value: Value
   min?: number
   max?: number
   options?: { label: string; value: string | number }[]
-  /** Not a MAA parameter: expands into additional tasks and exists only for tasks MASC builds itself. */
-  extra?: boolean
 }
 type FieldSpec = Field & { legacyValue?: Value }
 type TaskKey = 'StartUp' | 'Fight' | 'Infrast' | 'Recruit' | 'Mall' | 'Award'
@@ -30,9 +32,6 @@ const client: FieldSpec = {
     { label: '韩服', value: 'YoStarKR' },
   ],
 }
-const stageField: FieldSpec = { key: 'stage', label: '关卡（留空使用当前或上次关卡）', kind: 'text', value: '' }
-const medicineField: FieldSpec = { key: 'medicine', label: '理智药上限', kind: 'number', value: 0, min: 0, max: 9999 }
-const seriesField: FieldSpec = { key: 'series', label: '连战倍率（−1 保持，0 自动）', kind: 'number', value: 1, min: -1, max: 10 }
 const annihilationOptions = [
   { label: '不使用剿灭', value: 'Close' }, { label: '剿灭', value: 'Annihilation' },
   { label: '龙门市区', value: 'LungmenDowntown@Annihilation' }, { label: '龙门外环', value: 'LungmenOutskirts@Annihilation' },
@@ -42,10 +41,8 @@ const taskSpecs: TaskSpec[] = [
   { key: 'StartUp', label: '开始唤醒', fields: [enable, client,
     { key: 'start_game_enabled', label: '自动启动游戏', kind: 'boolean', value: true, legacyValue: false },
   ] },
-  { key: 'Fight', label: '理智作战', fields: [enable, stageField, medicineField, seriesField,
+  { key: 'Fight', label: '理智作战', fields: [enable,
     { key: 'times', label: '作战次数上限', kind: 'number', value: 1, legacyValue: 2147483647, min: 0, max: 2147483647 },
-    { key: 'remain_stage', label: '剩余理智关卡（作战后追加一次，留空不使用）', kind: 'text', value: '', extra: true },
-    { key: 'annihilation', label: '剿灭作战（先于日常作战执行）', kind: 'select', value: 'Close', extra: true, options: annihilationOptions },
   ] },
   { key: 'Infrast', label: '基建换班', fields: [enable,
     { key: 'mode', label: '换班模式', kind: 'select', value: 0, options: [
@@ -74,11 +71,99 @@ const taskSpecs: TaskSpec[] = [
   ] },
 ]
 
+// taskSettings carries the client type the stage list is read for.
+const stageSource = (): Partial<FormField> => ({ kind: 'select', source: 'maa.stages', sourceBy: 'scriptId', sourceInputs: ['taskSettings'], allowCustom: true, plannable: true })
+const stageKeys = [['fightStage', '关卡'], ['fightStage1', '备选关卡 1'], ['fightStage2', '备选关卡 2'], ['fightStage3', '备选关卡 3']] as const
+const seriesOptions = [{ label: 'AUTO', value: 0 }, ...[1, 2, 3, 4, 5, 6].map(value => ({ label: String(value), value })), { label: '不切换', value: -1 }]
+
+/** Declarative account fields of the Fight task; all of them can be planned per day (docs/contracts/plans.md). */
+export function maaFightFields(section: string): FormField[] {
+  return [
+    { key: 'fightStage', label: '关卡', ...stageSource(), section, options: [{ label: '当前或上次关卡', value: '' }],
+      hint: '可选择列表中的关卡，或直接输入关卡码。今天未开放时依次改用备选关卡。' },
+    ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }] })),
+    // No defaults: an empty value keeps what an original task file says, and MASC's own tasks use 0 and 1.
+    { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, hint: '留空不使用理智药。' },
+    { key: 'fightSeries', label: '连战次数', kind: 'select', options: seriesOptions, section, plannable: true, hint: '留空为 1 次。' },
+    { key: 'fightRemainStage', label: '剩余理智关卡', ...stageSource(), section, options: [{ label: '不使用', value: '' }],
+      hint: '日常作战结束后，用剩余理智再刷一次这个关卡。' },
+    { key: 'fightAnnihilation', label: '剿灭作战', kind: 'select', options: annihilationOptions, section, plannable: true,
+      hint: '先于日常作战执行，本周剿灭奖励领满后 MAA 自动结束。' },
+  ]
+}
+
+export const maaFightKeys = maaFightFields('').map(field => field.key)
+
+/** The Fight values of an account after plans apply; undefined keys were never configured. */
+export type MaaFightConfig = { candidates: StageCandidate[]; medicine?: number; series?: number; remainStage?: string; annihilation?: string }
+/** The Fight values a run uses: `stage` undefined keeps the default, null skips the daily Fight. */
+export type MaaFight = Omit<MaaFightConfig, 'candidates'> & { stage?: string | null }
+
+function stageCode(account: Input, key: string, label: string) {
+  const value = account[key]
+  if (value === undefined || value === null || value === '') return undefined
+  const code = typeof value === 'number' ? String(value) : value
+  if (typeof code !== 'string' || code.length > 128 || /[\u0000-\u001f\u007f]/u.test(code)) throw new Error(`「${label}」无效`)
+  return code.trim() || undefined
+}
+
+export function readMaaFight(account: Input): MaaFightConfig {
+  const candidates = stageKeys.flatMap(([key, label]) => {
+    const stage = stageCode(account, key, label)
+    return stage ? [{ label, stage }] : []
+  })
+  const result: MaaFightConfig = { candidates }
+  const value = (key: string) => account[key] === null || account[key] === '' ? undefined : account[key]
+  const [medicine, series, annihilation] = [value('fightMedicine'), value('fightSeries'), value('fightAnnihilation')]
+  if (medicine !== undefined) {
+    if (typeof medicine !== 'number' || !Number.isInteger(medicine) || medicine < 0 || medicine > 9999) throw new Error('「理智药上限」无效')
+    result.medicine = medicine
+  }
+  if (series !== undefined) {
+    if (!seriesOptions.some(option => option.value === series)) throw new Error('「连战次数」无效')
+    result.series = series as number
+  }
+  const remainStage = stageCode(account, 'fightRemainStage', '剩余理智关卡')
+  if (remainStage && remainStage !== '-') result.remainStage = remainStage
+  if (annihilation !== undefined) {
+    if (!annihilationOptions.some(option => option.value === annihilation)) throw new Error('「剿灭作战」无效')
+    result.annihilation = annihilation as string
+  }
+  return result
+}
+
+/** The Fight values without looking at open days: the first stage candidate. */
+export function staticMaaFight({ candidates, ...fight }: MaaFightConfig): MaaFight {
+  return { ...fight, ...candidates.length ? { stage: candidates[0]!.stage } : {} }
+}
+
+/** The client type of an account: the StartUp override, else the original task file's, else the official server. */
+export function maaClientType(account: Input): string {
+  try {
+    const stored = readSettings(account.taskSettings)
+    const base = account.taskSettings === undefined ? undefined : object(account.taskBase)
+    const selected = stored.StartUp?.client_type ?? (base ? settingsClient(stored, base) : undefined)
+    return typeof selected === 'string' ? selected : String(client.value)
+  } catch {
+    return String(client.value)
+  }
+}
+
+const clocks: Record<string, GameClock> = {
+  Official: serverClock('国服', 8, 4), Bilibili: serverClock('国服', 8, 4), txwy: serverClock('国服', 8, 4),
+  YoStarEN: serverClock('国际服', -7, 4), YoStarJP: serverClock('日服', 9, 4), YoStarKR: serverClock('韩服', 9, 4),
+}
+
+/** MAA's day changes at 04:00 server time; the server follows the account's client type. */
+export function maaGameClock(account: Input): GameClock {
+  return clocks[maaClientType(account)] ?? clocks.Official!
+}
+
 export function managedMaaTaskLabel(key: string) {
   return taskSpecs.find(task => task.key === key)?.label
 }
 
-export function maaTaskTags(document: Input) {
+export function maaTaskTags(document: Input, alternates: readonly string[] = []) {
   const tasks = entries(document).map(object).filter(task => task !== undefined)
   const tags: { text: string; tone: 'primary' | 'info' | 'success' }[] = []
   const hasVariants = (task: Input) => Array.isArray(task.variants) && task.variants.length > 0
@@ -92,10 +177,11 @@ export function maaTaskTags(document: Input) {
   const fights = active('Fight')
   const stages = new Set(fights.map(task => {
     const stage = object(task.params)?.stage
-    if (dynamic(task) || stage !== undefined && !valid(stageField, stage)) return '按任务配置'
+    if (dynamic(task) || stage !== undefined && typeof stage !== 'string') return '按任务配置'
     return typeof stage === 'string' && stage.trim() ? stage.trim() : '当前或上次关卡'
   }))
   tags.push({ text: stages.size ? `关卡：${[...stages].join('、')}` : '作战：关闭', tone: stages.size ? 'primary' : 'info' })
+  if (stages.size && alternates.length) tags.push({ text: `备选：${alternates.join('、')}`, tone: 'primary' })
 
   const modes = new Set(active('Infrast').map(task => {
     if (dynamic(task)) return '按任务配置'
@@ -120,7 +206,6 @@ function object(value: unknown): Input | undefined {
 function valid(field: Field, value: unknown): value is Value {
   switch (field.kind) {
     case 'boolean': return typeof value === 'boolean'
-    case 'text': return typeof value === 'string' && value.length <= 128 && !/[\u0000-\u001f\u007f]/u.test(value)
     case 'select': return field.options!.some(option => option.value === value)
     case 'number':
       return typeof value === 'number' && Number.isInteger(value) && value >= field.min! && value <= field.max!
@@ -172,12 +257,39 @@ function legacyNumber(value: unknown): unknown {
   return typeof value === 'string' && /^-?\d+$/u.test(value) ? Number(value) : value
 }
 
-export function migrateLegacyMaaSettings(raw: unknown): string | undefined {
+/** An original stage value: '-' is unset, '*' is the current stage (''). */
+function legacyStage(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const stage = value.trim()
+  if (!stage || stage === '-' || stage.length > 128 || /[\u0000-\u001f\u007f]/u.test(stage)) return undefined
+  return stage === '*' ? '' : stage
+}
+
+/** The Fight account fields of one original stage group (fixed user settings or a plan slot). */
+function legacyFight(group: Input): Input {
+  const values: Input = {}
+  const stages: [string, unknown][] = [['fightStage', group.Stage], ['fightStage1', group.Stage_1], ['fightStage2', group.Stage_2], ['fightStage3', group.Stage_3]]
+  for (const [key, raw] of stages) {
+    const stage = legacyStage(raw)
+    if (stage !== undefined) values[key] = stage
+  }
+  const remain = legacyStage(group.Stage_Remain)
+  if (remain) values.fightRemainStage = remain
+  const medicine = legacyNumber(group.MedicineNumb)
+  if (typeof medicine === 'number' && Number.isInteger(medicine) && medicine >= 0 && medicine <= 9999) values.fightMedicine = medicine
+  const series = legacyNumber(group.SeriesNumb)
+  if (seriesOptions.some(option => option.value === series)) values.fightSeries = series
+  return values
+}
+
+/** Account form values of an original MaaUserConfig: task overrides in `taskSettings`, fixed Fight settings in their own fields. */
+export function migrateLegacyMaaAccount(raw: unknown): Input {
   const source = object(raw)
   const info = object(source?.Info) ?? {}
   const task = object(source?.Task) ?? {}
   const stage = object(source?.Stage) ?? {}
   const settings: Settings = {}
+  const values: Input = {}
   if (valid(client, info.Server)) settings.StartUp = { client_type: info.Server }
 
   if (info.IfQuickConfig !== false) {
@@ -196,27 +308,57 @@ export function migrateLegacyMaaSettings(raw: unknown): string | undefined {
       settings.Infrast = { ...settings.Infrast, mode: infrastMode === 'Normal' ? 0 : 20000 }
     }
     const stageMode = stage.StageMode ?? info.StageMode ?? info.PlanMode ?? info.SanityMode
-    const fight: NonNullable<Settings['Fight']> = {}
-    if (stageMode === undefined || stageMode === 'Fixed') {
-      const rawStage = stage.Stage ?? info.Stage
-      const primary = typeof rawStage === 'string' ? rawStage.trim() : rawStage
-      const medicine = legacyNumber(stage.MedicineNumb ?? info.MedicineNumb)
-      const series = legacyNumber(stage.SeriesNumb ?? info.SeriesNumb)
-      if (valid(stageField, primary) && primary && primary !== '-') fight.stage = primary
-      if (valid(medicineField, medicine)) fight.medicine = medicine
-      if (valid(seriesField, series)) fight.series = series
+    const fixed = stageMode === undefined || stageMode === 'Fixed'
+    // A plan table converts into a MASC plan the host binds to the account (plans.fromLegacy).
+    if (fixed) {
+      Object.assign(values, legacyFight({ ...info, ...stage }))
+    } else {
+      const remain = legacyStage(stage.Stage_Remain)
+      if (remain) values.fightRemainStage = remain
     }
-    const remain = typeof stage.Stage_Remain === 'string' ? stage.Stage_Remain.trim() : ''
-    if (valid(stageField, remain) && remain && remain !== '-' && remain !== '*') fight.remain_stage = remain
     const annihilation = info.Annihilation ?? task.Annihilation
     if (typeof annihilation === 'string' && annihilation !== 'Close' && annihilationOptions.some(option => option.value === annihilation)) {
-      fight.annihilation = annihilation
+      values.fightAnnihilation = annihilation
     }
-    // Do not turn a missing stage or unresolved plan into a run of the last played stage.
-    if (task.IfFight === false || (task.IfFight === true && fight.stage !== undefined)) fight.enable = task.IfFight
-    if (Object.keys(fight).length) settings.Fight = fight
+    // Do not turn a missing stage or an unresolved plan into a run of the last played stage: in plan mode the stages come
+    // from a plan the host may fail to convert or bind, so Fight stays as it is until the user checks the plan.
+    const hasStage = fixed && ['fightStage', 'fightStage1', 'fightStage2', 'fightStage3'].some(key => values[key] !== undefined)
+    if (task.IfFight === false || (task.IfFight === true && hasStage)) settings.Fight = { enable: task.IfFight }
   }
-  return Object.keys(settings).length ? JSON.stringify(settings) : undefined
+  // '' (the current stage) is how an empty field is stored.
+  for (const [key, value] of Object.entries(values)) if (value === '') delete values[key]
+  return { ...values, ...Object.keys(settings).length ? { taskSettings: JSON.stringify(settings) } : {} }
+}
+
+const legacyWeekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+
+function legacySlot(group: unknown): PlanSlot {
+  const account = legacyFight(object(group) ?? {})
+  return Object.keys(account).length ? { account } : {}
+}
+
+/** An original MaaPlanConfig (ALL / Weekly / Rotate) as a MASC plan; `day` places today's rotation day as the original did. */
+export function maaPlanFromLegacy(config: Input, day: GameDay = gameDay(clocks.Official!)): PlanBody | undefined {
+  const info = object(config.Info) ?? {}
+  const name = typeof info.Name === 'string' && info.Name.trim() ? info.Name.trim() : undefined
+  const named = name ? { name } : {}
+  switch (info.Mode ?? 'ALL') {
+    case 'ALL':
+      return { ...named, cycle: { kind: 'fixed' }, base: legacySlot(config.ALL), days: {}, dates: {} }
+    case 'Weekly':
+      return { ...named, cycle: { kind: 'weekly' }, base: {}, dates: {},
+        days: Object.fromEntries(legacyWeekdays.map((weekday, index) => [String(index), legacySlot(config[weekday])])) }
+    case 'Rotate': {
+      const length = legacyNumber(info.RotateDays ?? 7)
+      if (typeof length !== 'number' || !Number.isInteger(length) || length < 1 || length > 31) return undefined
+      // One rotation day is every day the same.
+      if (length === 1) return { ...named, cycle: { kind: 'fixed' }, base: legacySlot(config.Day1), days: {}, dates: {} }
+      return { ...named, cycle: { kind: 'rotate', length, anchor: anchorFromOrdinal(length, day) }, base: {}, dates: {},
+        days: Object.fromEntries(Array.from({ length }, (_, index) => [String(index + 1), legacySlot(config[`Day${index + 1}`])])) }
+    }
+    default:
+      return undefined
+  }
 }
 
 function withValue({ legacyValue: _legacyValue, ...field }: FieldSpec, value: Value): Field {
@@ -277,7 +419,7 @@ function legacyRows(base: Input): LegacyRow[] {
     }
     for (const field of spec.fields) {
       // The existing document and resource configuration select the client.
-      if (field === client || field.extra) continue
+      if (field === client) continue
       if (spec.key === 'Infrast' && params.mode === 10000 && ['mode', 'drones'].includes(field.key)) {
         view.note = '原任务的自定义排班模式和无人机设置保持原样。'
         continue
@@ -290,28 +432,21 @@ function legacyRows(base: Input): LegacyRow[] {
   })
 }
 
-export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[]; stageServer: Value } {
+export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[] } {
   const stored = readSettings(settings)
-  const selected = settingsClient(stored, base)
-  const stageServer = selected ?? client.value
-  const max = seriesLimit(selected, base)
-  const describedField = (key: TaskKey, field: FieldSpec) => {
-    const result = withValue(field, stored[key]?.[field.key] ?? field.value)
-    return field.key === 'series' ? { ...result, max } : result
-  }
-  if (base) return { stageServer, tasks: legacyRows(base).map(({ view }) => ({
+  const describedField = (key: TaskKey, field: FieldSpec) => withValue(field, stored[key]?.[field.key] ?? field.value)
+  if (base) return { tasks: legacyRows(base).map(({ view }) => ({
     ...view, fields: view.fields.map(field => describedField(view.key, field)),
   })) }
-  return { stageServer, tasks: taskSpecs.map(spec => ({
+  return { tasks: taskSpecs.map(spec => ({
     key: spec.key, label: spec.label,
     fields: spec.fields.filter(field => spec.key !== 'StartUp' || field !== enable)
       .map(field => describedField(spec.key, field)),
   })) }
 }
 
-function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
-  const params: Input = { ...Object.fromEntries(spec.fields.filter(field => !field.extra).map(field => [field.key, field.value])), ...patch }
-  for (const field of spec.fields) if (field.extra) delete params[field.key]
+function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value, fight: MaaFight = {}) {
+  const params: Input = { ...Object.fromEntries(spec.fields.map(field => [field.key, field.value])), ...patch }
   switch (spec.key) {
     case 'StartUp':
       params.enable = true
@@ -319,7 +454,7 @@ function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
       else delete params.client_type
       break
     case 'Fight':
-      params.stone = 0
+      Object.assign(params, { stage: fight.stage ?? '', medicine: fight.medicine ?? 0, series: fight.series ?? 1, stone: 0 })
       break
     case 'Infrast':
       params.facility = ['Mfg', 'Trade', 'Power', 'Control', 'Reception', 'Office', 'Dorm']
@@ -337,30 +472,41 @@ function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value) {
   return { type: spec.key, params }
 }
 
-export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input {
+/** Overrides of the original task file's Fight entry from the Fight account fields; unset fields keep the file's values. */
+function fightOverlay(fight: MaaFight): Input {
+  return {
+    ...typeof fight.stage === 'string' && fight.stage ? { stage: fight.stage } : {},
+    ...fight.stage === null ? { enable: false } : {},
+    ...fight.medicine !== undefined ? { medicine: fight.medicine } : {},
+    ...fight.series !== undefined ? { series: fight.series } : {},
+  }
+}
+
+/**
+ * The maa-cli task document of an account. `fight` holds the Fight account fields (after plans apply and the open stage
+ * was chosen); `log` receives notes about settings that do not apply.
+ */
+export function compileManagedMaaTasks(settings?: unknown, base?: Input, fight: MaaFight = {}, log?: (line: string) => void): Input {
   const stored = readSettings(settings)
   if (!base) {
     if (stored.StartUp?.enable === false) throw new Error('MAA 任务需要先唤醒游戏')
     const clientType = stored.StartUp?.client_type ?? client.value
-    if (stored.Fight?.enable === true) checkSeries(stored.Fight.series, seriesLimit(clientType))
+    if (stored.Fight?.enable === true) checkSeries(fight.series, seriesLimit(clientType))
     return {
       client_type: clientType,
       tasks: taskSpecs.flatMap(spec => {
         const patch = stored[spec.key]
         if (spec.key === 'StartUp') return [newTask(spec, patch, clientType)]
         const list: ReturnType<typeof newTask>[] = []
-        if (spec.key === 'Fight') {
-          const annihilation = patch?.annihilation
-          if (typeof annihilation === 'string' && annihilation !== 'Close') {
-            // MAA ends the stage by itself once the weekly reward is complete.
-            list.push({ type: 'Fight', params: { stage: annihilation, medicine: 0, series: 1, times: 2147483647, stone: 0 } })
-          }
+        if (spec.key === 'Fight' && fight.annihilation && fight.annihilation !== 'Close') {
+          // MAA ends the stage by itself once the weekly reward is complete.
+          list.push({ type: 'Fight', params: { stage: fight.annihilation, medicine: 0, series: 1, times: 2147483647, stone: 0 } })
         }
         if (patch?.enable !== true) return list
-        list.push(newTask(spec, patch, clientType))
-        const remain = spec.key === 'Fight' ? patch.remain_stage : undefined
-        if (typeof remain === 'string' && remain.trim() && remain.trim() !== '-') {
-          list.push({ type: 'Fight', params: { stage: remain.trim(), medicine: 0, series: 0, times: 2147483647, stone: 0 } })
+        // No stage open today: skip the daily Fight, the remaining sanity stage still uses up the sanity.
+        if (spec.key !== 'Fight' || fight.stage !== null) list.push(newTask(spec, patch, clientType, fight))
+        if (spec.key === 'Fight' && fight.remainStage) {
+          list.push({ type: 'Fight', params: { stage: fight.remainStage, medicine: 0, series: 0, times: 2147483647, stone: 0 } })
         }
         return list
       }),
@@ -371,18 +517,30 @@ export function compileManagedMaaTasks(settings?: unknown, base?: Input): Input 
   // Without a document-wide client type, let maa-cli evaluate the existing tasks before picking one.
   const clientType = valid(client, base.client_type) ? base.client_type : undefined
   const limit = seriesLimit(settingsClient(stored, base), base)
+  if (fight.remainStage || fight.annihilation && fight.annihilation !== 'Close') {
+    log?.('账号沿用旧版 MAA 任务文件，剩余理智关卡和剿灭作战不生效')
+  }
   let startup: ReturnType<typeof newTask> | undefined
   for (const { view, spec, entry, index } of legacyRows(base)) {
     const patch = stored[spec.key]
-    if (!patch) continue
-    if (Object.keys(patch).some(key => !view.fields.some(field => field.key === key))) {
+    let overlay: Input = {}
+    if (spec.key === 'Fight') {
+      overlay = fightOverlay(fight)
+      if (Object.keys(overlay).length && !view.fields.length) {
+        log?.('旧版 MAA 任务文件中的理智作战使用条件、变体或多条任务，理智作战的关卡、理智药和连战次数不生效')
+        overlay = {}
+      }
+    }
+    if (!patch && !Object.keys(overlay).length) continue
+    if (patch && Object.keys(patch).some(key => !view.fields.some(field => field.key === key))) {
       throw new Error(`「${spec.label}」的覆盖项与原任务设置冲突，请清除覆盖后重试`)
     }
-    if (spec.key === 'Fight' && (patch.enable ?? (entry && object(entry.params)?.enable !== false))) checkSeries(patch.series, limit)
+    const changes = { ...patch, ...overlay }
+    if (spec.key === 'Fight' && (changes.enable ?? (entry && object(entry.params)?.enable !== false))) checkSeries(fight.series, limit)
     if (entry && index !== undefined) {
-      tasks[index] = { ...entry, params: { ...object(entry.params), ...patch } }
-    } else if (patch.enable === true) {
-      const task = newTask(spec, patch, clientType)
+      tasks[index] = { ...entry, params: { ...object(entry.params), ...changes } }
+    } else if (patch?.enable === true && changes.enable !== false) {
+      const task = newTask(spec, patch, clientType, fight)
       if (spec.key === 'StartUp') startup = task
       else tasks.push(task)
     }

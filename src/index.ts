@@ -14,11 +14,17 @@ import { fileURLToPath } from 'node:url'
 export default function createFeature(runtime: FeatureRuntime) {
   const files = runtime.files.forPlugin('maa')
   const profileRoot = createNativeProfileRoot(files, runtime.dataDir)
-  const maa = createMaa(files, profileRoot)
+  // Runs read stage open days through the registered `maa.stages` source, which owns the cloud access and its cache.
+  let stageRegistry: UiRegistry | undefined
+  const maa = createMaa(files, profileRoot, async server => stageRegistry?.resolveOptions('maa.stages', { values: { server } }))
   return adapterFeature(maa, { icon: new URL('./assets/maa.png', import.meta.url), apply(ctx) {
     ctx.inject(['mas.ui', 'mas.scripts'], scope => {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
+      scope.effect(() => {
+        stageRegistry = ui
+        return () => { if (stageRegistry === ui) stageRegistry = undefined }
+      })
       ui.fieldEditor(scope, 'maa-task-settings', {
         root: fileURLToPath(new URL('./client/', import.meta.url)), entry: 'maa-task-settings.js', access: {},
         hosted: { read: readHostedMaaSettings, merge: mergeHostedMaaSettings },
