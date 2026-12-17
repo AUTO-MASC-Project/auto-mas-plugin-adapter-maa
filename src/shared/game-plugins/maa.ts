@@ -412,7 +412,7 @@ async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages
       if (seen.length < 1000) seen.push(text)
       if (!sixStar && isSixStarLine(text)) {
         sixStar = true
-        options.notice?.({ key: 'six-star', title: '喜报：公招出六星', text: '本次自动代理的公开招募出现了六星干员。' })
+        options.notice?.({ key: 'six-star', title: '喜报：公招出六星', body: '本次自动代理的公开招募出现了六星干员。' })
       }
       options.log(text)
     }
@@ -464,6 +464,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
   targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }] },
+  notices: [{ key: 'six-star', title: '公招出六星', level: 'success', description: '自动公招出现六星干员时提醒' }],
   exceptions: [{
     kind: 'ui.editor',
     summary: 'MAA 任务配置由插件自带的编辑器编辑',

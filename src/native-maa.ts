@@ -229,7 +229,7 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
         if (seen.length < 1000) seen.push(text)
         if (!sixStar && isSixStarLine(text)) {
           sixStar = true
-          options.notice?.({ key: 'six-star', title: '喜报：公招出六星', text: '本次自动代理的公开招募出现了六星干员。' })
+          options.notice?.({ key: 'six-star', title: '喜报：公招出六星', body: '本次自动代理的公开招募出现了六星干员。' })
         }
         options.log(text)
       } }, { directory: join(editor, 'debug'), filenames: /^gui\.log$/i }, {
