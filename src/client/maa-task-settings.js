@@ -1,6 +1,5 @@
 // Field editor for `taskSettings` (editor 'maa-task-settings'). Drawn by the console through context.render, so it needs no build step.
 
-const stagePicker = '$stage'
 const backupDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
 
 function isRecord(value) {
@@ -39,14 +38,12 @@ export function mount(element, initialContext) {
   let restoring = false
   let saved = {}
   let settingsRequest
-  let stageServer
-  let stageRequest
-  let stageOptions = []
-  let stageLoading = false
-  let stageHint = ''
   let disposed = false
 
   const draft = () => readSettings(modelValue)
+  // Fight fields drawn as selects over the `maa.stages` option source, with the value that leaves each one empty.
+  const stageFields = { stage: '使用当前或上次关卡', remain_stage: '不使用' }
+  const isStageField = (task, field) => task.key === 'Fight' && Object.hasOwn(stageFields, field.key)
 
   function fieldValue(task, field) {
     const values = draft()?.[task.key]
@@ -54,7 +51,7 @@ export function mount(element, initialContext) {
   }
 
   function currentStageServer() {
-    if (!settings?.tasks.some(task => task.key === 'Fight' && task.fields.some(field => field.key === 'stage'))) return undefined
+    if (!settings?.tasks.some(task => task.fields.some(field => isStageField(task, field)))) return undefined
     return String(draft()?.StartUp?.client_type ?? settings.stageServer ?? 'Official')
   }
 
@@ -65,35 +62,6 @@ export function mount(element, initialContext) {
     return ['Official', 'Bilibili'].includes(server) ? 10 : 6
   }
 
-  async function loadStages(server) {
-    stageRequest?.abort()
-    stageRequest = undefined
-    stageServer = server
-    stageOptions = []
-    stageHint = ''
-    stageLoading = !!server
-    if (!server) return
-    const request = stageRequest = new AbortController()
-    try {
-      const data = await context.query('maa.stage.options', { server }, request.signal)
-      if (request.signal.aborted) return
-      stageOptions = Array.isArray(data?.options) ? data.options : []
-      if (data?.stale) stageHint = '活动关卡暂时无法更新，仍可选择常驻关卡或输入关卡码。'
-    } catch {
-      if (!request.signal.aborted) stageHint = '无法读取关卡列表，可输入自定义关卡码。'
-    } finally {
-      if (!request.signal.aborted) {
-        stageLoading = false
-        draw()
-      }
-    }
-  }
-
-  function syncStages() {
-    const server = currentStageServer()
-    if (server !== stageServer) void loadStages(server)
-  }
-
   async function load() {
     settingsRequest?.abort()
     const request = settingsRequest = new AbortController()
@@ -102,7 +70,6 @@ export function mount(element, initialContext) {
     settings = undefined
     loading = true
     saved = draft() ?? {}
-    syncStages()
     draw()
     try {
       const result = await context.query('maa.task.settings', { scriptId, accountId, businessOnly: businessOnly === true }, request.signal)
@@ -117,7 +84,6 @@ export function mount(element, initialContext) {
     } finally {
       if (!request.signal.aborted) {
         loading = false
-        syncStages()
         draw()
       }
     }
@@ -126,7 +92,6 @@ export function mount(element, initialContext) {
   function emit(next) {
     modelValue = Object.keys(next).length ? JSON.stringify(next) : ''
     context.onChange(modelValue)
-    syncStages()
     draw()
   }
 
@@ -136,8 +101,7 @@ export function mount(element, initialContext) {
     if (!current) return
     let next = current
     for (const field of task.fields) {
-      let value = values[field.key]
-      if (field.key === 'stage' && values[stagePicker] !== undefined && values[stagePicker] !== stageValue(task, field)) value = values[stagePicker]
+      const value = values[field.key]
       if (!isScalar(value) || value === fieldValue(task, field)) continue
       const params = { ...next[task.key], [field.key]: value }
       if (value === field.value && !Object.hasOwn(saved[task.key] ?? {}, field.key)) delete params[field.key]
@@ -147,21 +111,14 @@ export function mount(element, initialContext) {
     if (next !== current) emit(next)
   }
 
-  function stageValue(task, field) {
-    const value = String(fieldValue(task, field))
-    return stageOptions.some(option => option.value === value) ? value : undefined
-  }
-
   function taskFields(task) {
     return task.fields.flatMap(field => {
       if (field.kind === 'boolean') return [{ key: field.key, label: field.label, kind: 'boolean' }]
       if (field.kind === 'number') return [{ key: field.key, label: field.label, kind: 'number', min: field.min, max: fieldMaximum(field) }]
       if (field.kind === 'select') return [{ key: field.key, label: field.label, kind: 'text', options: field.options ?? [] }]
-      if (task.key === 'Fight' && field.key === 'stage') {
-        const hint = stageLoading ? '正在读取关卡列表…' : stageHint || undefined
-        const input = { key: field.key, label: field.label, kind: 'text', maxLength: 128, placeholder: '选择或输入关卡码', ...(hint ? { hint } : {}) }
-        if (!stageOptions.length) return [input]
-        return [input, { key: stagePicker, label: '从关卡列表选择', kind: 'text', options: stageOptions.map(option => ({ label: option.label, value: option.value })) }]
+      if (isStageField(task, field)) {
+        return [{ key: field.key, label: field.label, kind: 'select', source: 'maa.stages', sourceValues: { server: currentStageServer() },
+          allowCustom: true, options: [{ label: stageFields[field.key], value: '' }], hint: '可选择列表中的关卡，或直接输入关卡码。' }]
       }
       return [{ key: field.key, label: field.label, kind: 'text', maxLength: 128 }]
     })
@@ -172,8 +129,6 @@ export function mount(element, initialContext) {
     const state = enable ? fieldValue(task, enable) === true ? '已启用' : '未启用' : undefined
     const description = [state, task.note].filter(Boolean).join(' · ')
     const values = Object.fromEntries(task.fields.map(field => [field.key, fieldValue(task, field)]))
-    const stage = task.key === 'Fight' && task.fields.find(field => field.key === 'stage')
-    if (stage && stageOptions.length) values[stagePicker] = stageValue(task, stage)
     return {
       type: 'fields', title: task.label, ...(description ? { description } : {}), disabled: draft() === null,
       fields: taskFields(task), values, onChange: next => updateTask(task, next),
@@ -276,14 +231,12 @@ export function mount(element, initialContext) {
       } else if (value !== modelValue) {
         // Only a value from outside the editor replaces the draft; the echo of our own change keeps it.
         modelValue = value
-        syncStages()
         draw()
       }
     },
     dispose() {
       disposed = true
       settingsRequest?.abort()
-      stageRequest?.abort()
       context.render(undefined)
     },
   }

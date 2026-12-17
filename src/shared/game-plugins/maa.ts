@@ -14,7 +14,9 @@ import { runProcess, type Account, type Script } from '@auto-mas/plugin-sdk/serv
 import type { RunOptions } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 import { configName, existingPath, optionalText } from './native.ts'
-import { profileOption, profilesIn } from '@auto-mas/plugin-sdk/server/profile-options'
+import { profileOption, profileSource } from '@auto-mas/plugin-sdk/server/profile-options'
+import type { OptionContext, OptionSourceSpec } from '@auto-mas/plugin-sdk/server/option-sources'
+import type { FieldOption } from '@auto-mas/plugin-sdk/server/fields'
 import { applyMaaOverrides } from './maa-task-settings.ts'
 import { compileManagedMaaTasks, describeManagedMaaTasks, maaTaskTags, migrateLegacyMaaSettings, normalizeManagedMaaSettings } from './maa-managed-tasks.ts'
 
@@ -91,11 +93,87 @@ async function commandPath(value: string) {
   throw new Error('找不到 maa-cli 可执行文件，请设置路径或将 maa/maa-cli 加入 PATH')
 }
 
-export async function maaProfiles(files: PluginFiles, input: Input) {
-  if (input.mode === 'native') return null
-  const reader = maaConfigReader(files, {}, maaInstallation(input))
-  const root = await reader.root().catch(() => undefined)
-  return root ? profilesIn(join(root, 'profiles'), fileExtensions) : []
+/** The MAA profiles folder of the effective configuration, or null in native mode where profiles do not apply. */
+function maaProfileDirectory(files: PluginFiles) {
+  // key, watch and resolve of one query share the lookup, which starts maa-cli.
+  const lookups = new WeakMap<OptionContext, Promise<string | null>>()
+  return (context: OptionContext) => {
+    let lookup = lookups.get(context)
+    if (!lookup) {
+      const { config } = context
+      lookup = config.mode === 'native' ? Promise.resolve(null)
+        : maaConfigReader(files, {}, maaInstallation(config), undefined, undefined, context.signal).root().then(root => join(root, 'profiles'))
+      lookups.set(context, lookup)
+    }
+    return lookup
+  }
+}
+
+const stageFeed = 'https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json'
+const activityGroup = '活动关卡'
+const regularGroup = '常驻关卡'
+// MAA publishes no readable list of the regular stages, so they are kept here (option.hardcoded).
+const regularStages: FieldOption[] = ([
+  ['1-7'], ['R8-11'], ['12-17-HARD'],
+  ['LS-6', '作战记录', '每日'], ['CE-6', '龙门币', '二四六日'], ['AP-5', '采购凭证', '一四六日'],
+  ['CA-5', '技巧概要', '二三五日'], ['SK-5', '碳', '一三五六'],
+  ['PR-A-1', '医疗/重装芯片', '一四五日'], ['PR-A-2', '医疗/重装芯片组', '一四五日'],
+  ['PR-B-1', '术师/狙击芯片', '一二五六'], ['PR-B-2', '术师/狙击芯片组', '一二五六'],
+  ['PR-C-1', '先锋/辅助芯片', '三四六日'], ['PR-C-2', '先锋/辅助芯片组', '三四六日'],
+  ['PR-D-1', '近卫/特种芯片', '二三六日'], ['PR-D-2', '近卫/特种芯片组', '二三六日'],
+] as const).map(([value, name, days]: readonly string[]) => ({
+  value: value!, label: name ? `${value} · ${name}` : value!, group: regularGroup, ...days ? { description: `${days}开放` } : {},
+}))
+
+function stageServer(values: Input) {
+  return typeof values.server === 'string' && values.server && values.server !== 'Bilibili' ? values.server : 'Official'
+}
+
+function activityTime(value: unknown, offset: number) {
+  if (typeof value !== 'string' || !/^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}$/u.test(value)) return NaN
+  return Date.parse(value.replaceAll('/', '-').replace(' ', 'T') + 'Z') - offset * 3_600_000
+}
+
+/** Side-story stages open right now on `server`, read from the MAA cloud catalog. */
+async function activityStages(context: OptionContext) {
+  const catalog = record(await context.fetch.json(stageFeed, { ttlMs: 30 * 60_000 })) ?? {}
+  if (!record(record(catalog.Official)?.sideStoryStage)) throw new Error('活动关卡目录无效')
+  const region = record(catalog[stageServer(context.values)])
+  const entries = record(region?.sideStoryStage)
+  if (!entries) {
+    context.stale('MAA 云端没有该服务器的活动关卡，仅列出常驻关卡')
+    return []
+  }
+  const stages = new Map<string, FieldOption>()
+  const now = Date.now()
+  for (const entry of Object.values(entries)) {
+    const { Activity, Stages } = record(entry) ?? {}
+    const { UtcStartTime, UtcExpireTime, TimeZone, StageName } = record(Activity) ?? {}
+    const offset = typeof TimeZone === 'number' ? TimeZone : 8
+    if (!(activityTime(UtcStartTime, offset) <= now && now < activityTime(UtcExpireTime, offset)) || !Array.isArray(Stages)) continue
+    for (const stage of Stages) {
+      const { Value, Display } = record(stage) ?? {}
+      if (typeof Value !== 'string' || !Value || stages.has(Value)) continue
+      stages.set(Value, { value: Value, label: typeof Display === 'string' && Display ? Display : Value, group: activityGroup,
+        ...typeof StageName === 'string' && StageName ? { description: StageName } : {} })
+    }
+  }
+  return [...stages.values()]
+}
+
+const stageSource: OptionSourceSpec = {
+  // Stage codes are the same for everyone; the list only depends on the server.
+  access: {},
+  cache: { key: context => stageServer(context.values) },
+  cloud: ['api.maa.plus'],
+  fallback: regularStages,
+  async resolve(context) {
+    const activities = await activityStages(context).catch(error => {
+      context.stale(`${error instanceof Error ? error.message : String(error)}，仅列出常驻关卡`)
+      return []
+    })
+    return [...activities, ...regularStages.filter(stage => !activities.some(activity => activity.value === stage.value))]
+  },
 }
 
 async function findConfig(directory: string, name: string, label: string, required = true) {
@@ -331,6 +409,16 @@ const spec: Omit<AdapterSpec, 'run'> = {
     summary: 'MAA 任务配置由插件自带的编辑器编辑',
     reason: '按任务分组的覆盖项、随区服变化的连战倍率上限，以及原生模式下在后端打开 MAA 和按时间恢复备份，无法用声明式字段表达',
     scope: ['taskSettings'],
+  }, {
+    kind: 'option.cloud',
+    summary: '关卡列表中的活动关卡从 MAA 云端读取',
+    reason: '活动关卡只发布在 MAA 云端',
+    scope: ['maa.stages'],
+  }, {
+    kind: 'option.hardcoded',
+    summary: '关卡列表中的常驻关卡写在插件里，云端不可用时只列出它们',
+    reason: '常驻关卡没有可读的本地数据文件',
+    scope: ['maa.stages'],
   }],
   hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings'],
@@ -380,6 +468,10 @@ const spec: Omit<AdapterSpec, 'run'> = {
 
 export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot): AdapterSpec {
   return { ...spec,
+    optionSources: {
+      'maa.profiles': profileSource(maaProfileDirectory(files), fileExtensions),
+      'maa.stages': stageSource,
+    },
     accountTags: (config, account) => maaAccountTags(files, config, account),
     validateRun: (script, signal) => validateMaaRun(files, profileRoot, script, signal),
     run: (script, options) => runMaa(files, profileRoot, script, options),

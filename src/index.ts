@@ -1,8 +1,7 @@
 import { adapterFeature } from '@auto-mas/plugin-sdk/server/adapters'
 import type { AccessService } from '@auto-mas/plugin-sdk/server/access'
 import type { FeatureRuntime } from '@auto-mas/plugin-sdk/server/features'
-import { createMaa, maaProfiles, maaTaskSettings } from './shared/game-plugins/maa.ts'
-import { scopedProfileOptions } from '@auto-mas/plugin-sdk/server/profile-options'
+import { createMaa, maaTaskSettings } from './shared/game-plugins/maa.ts'
 import { mergeHostedMaaSettings, readHostedMaaSettings } from './shared/game-plugins/maa-managed-tasks.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
@@ -11,18 +10,15 @@ import { nativeAccountStatus, nativeProgram, openNativeAccount, restoreNativeAcc
 import { createNativeProfileRoot } from './native-profiles.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createStageOptions } from './stage-options.ts'
 
 export default function createFeature(runtime: FeatureRuntime) {
   const files = runtime.files.forPlugin('maa')
   const profileRoot = createNativeProfileRoot(files, runtime.dataDir)
   const maa = createMaa(files, profileRoot)
   return adapterFeature(maa, { icon: new URL('./assets/maa.png', import.meta.url), apply(ctx) {
-    scopedProfileOptions(ctx, maa.id, 'maa.profiles', input => maaProfiles(files, input))
     ctx.inject(['mas.ui', 'mas.scripts'], scope => {
       const scripts = scope.get('mas.scripts') as ScriptManager
       const ui = scope.get('mas.ui') as UiRegistry
-      const stageOptions = createStageOptions()
       ui.fieldEditor(scope, 'maa-task-settings', {
         root: fileURLToPath(new URL('./client/', import.meta.url)), entry: 'maa-task-settings.js', access: {},
         hosted: { read: readHostedMaaSettings, merge: mergeHostedMaaSettings },
@@ -61,7 +57,7 @@ export default function createFeature(runtime: FeatureRuntime) {
           if (managesWorkspace()) throw error
           throw new Error('无法读取此账号的任务设置')
         }
-      }, 'maa.stage.options': input => stageOptions(input.server) }, { 'maa.native.open': async (input, actor, isCurrent) => {
+      } }, { 'maa.native.open': async (input, actor, isCurrent) => {
         if (actor?.role !== 'admin') throw new Error('请使用管理员账号打开后端桌面窗口')
         const { script, account } = nativeAccount(input)
         const command = await nativeProgram(script.adapterConfig?.guiCommand)
@@ -84,7 +80,7 @@ export default function createFeature(runtime: FeatureRuntime) {
           return { backups: await restoreNativeAccount(profileRoot, script, account.id, input.backupId, isCurrent) }
         } finally { release() }
       } }, {
-        queries: { 'maa.stage.options': {}, 'maa.task.settings': input => {
+        queries: { 'maa.task.settings': input => {
           if (typeof input.scriptId !== 'string' || !/^[\w-]+$/u.test(input.scriptId)) return
           if (input.accountId === undefined || input.businessOnly !== true) return { capability: 'workspace.manage' as const, scriptId: input.scriptId }
           if (typeof input.accountId === 'string' && /^[\w-]+$/u.test(input.accountId)) {
