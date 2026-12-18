@@ -4,7 +4,7 @@
     "type": "git",
     "url": "git+https://github.com/AUTO-MASC-Project/auto-mas-plugin-adapter-maa.git"
   },
-  "version": "0.2.7",
+  "version": "0.3.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "./dist/index.js",
@@ -31,7 +31,7 @@
     "hidden": false,
     "category": "adapter",
     "description": {
-      "zh": "通过 maa-cli 或原生 MAA 窗口运行明日方舟自动化任务",
+      "zh": "通过已登记的 maa-cli 或图形版 MAA 运行明日方舟自动化任务",
       "en": "Run Arknights automation tasks with maa-cli or the Windows MAA client"
     }
   },
@@ -43,7 +43,7 @@
       "cordis": "4.0.0-rc.13",
       "jsonc-parser": "~3.3.1",
       "schemastery": "~3.18.0",
-      "@auto-mas/plugin-sdk": "~0.1.7",
+      "@auto-mas/plugin-sdk": "~0.1.8",
       "yaml": "~2.8.2"
     },
     "optionalHostDependencies": [
@@ -51,8 +51,8 @@
     ]
   },
   "peerDependencies": {
-    "@auto-mas/plugin-sdk": "~0.1.7",
-    "@auto-mas/runtime": "^0.11.6"
+    "@auto-mas/plugin-sdk": "~0.1.8",
+    "@auto-mas/runtime": "^0.11.8"
   },
   "optionalDependencies": {
     "@maaxyz/maa-node": "5.16.1"

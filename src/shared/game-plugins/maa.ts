@@ -25,7 +25,8 @@ import {
 import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
 import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
 
-import { nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
+import { isNativeInstallation, maaCliKind, maaGuiKind, maaGuiProgram, nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
+import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
 
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
 const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
@@ -37,8 +38,12 @@ function legacyTaskName(config: Input, account: Input) {
   return task ? configName(task, '任务') : undefined
 }
 
-export function maaInstallation(config: Input) {
-  const command = optionalText(config, 'command') || 'maa'
+type CliProgram = Pick<InstallationSnapshot, 'kind' | 'path'> | undefined
+
+/** maa-cli of the script's program, with the configuration and data directories of the script. */
+export function maaInstallation(program: CliProgram, config: Input) {
+  if (!program || program.kind !== maaCliKind) throw new Error('请在托管配置中选择 maa-cli 脚本程序')
+  const command = program.path
   const configRoot = optionalText(config, 'configRoot')
   const dataRoot = optionalText(config, 'dataRoot')
   const env = {
@@ -48,7 +53,7 @@ export function maaInstallation(config: Input) {
   return { command, env: configRoot || dataRoot ? env : undefined }
 }
 
-async function cliDirectories(files: PluginFiles, dataRoot?: string) {
+export async function cliDirectories(files: PluginFiles, dataRoot?: string) {
   // Separate the caches of independently selected MaaCore installations, as before.
   const path = dataRoot && normalize(dataRoot)
   const key = path ? createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex') : 'default'
@@ -56,7 +61,7 @@ async function cliDirectories(files: PluginFiles, dataRoot?: string) {
   return { MAA_STATE_DIR: state, MAA_CACHE_DIR: cache }
 }
 
-function launchMaa(config: Input, account: Input, task: string, address?: string) {
+function launchMaa(program: CliProgram, config: Input, account: Input, task: string, address?: string) {
   const profile = optionalText(account, 'profile') || optionalText(config, 'profile')
   const args = ['run', task, '--batch']
   if (profile) args.push('--profile', configName(profile, '设备配置'))
@@ -64,11 +69,7 @@ function launchMaa(config: Input, account: Input, task: string, address?: string
     if (!/^[\w.:[\]-]{1,256}$/u.test(address) || address.startsWith('-')) throw new Error('MAA 的 ADB 设备地址或序列号无效')
     args.push('--addr', address)
   }
-  return { ...maaInstallation(config), args }
-}
-
-export function maaLaunch(config: Input, account: Input) {
-  return launchMaa(config, account, legacyTaskName(config, account) ?? '')
+  return { ...maaInstallation(program, config), args }
 }
 
 async function isFile(path: string) {
@@ -78,7 +79,7 @@ async function isFile(path: string) {
   }))?.isFile() === true
 }
 
-async function commandPath(value: string) {
+export async function commandPath(value: string) {
   if (!isAbsolute(value) && !executableNames.includes(value.toLowerCase())) throw new Error('请选择 maa-cli 的可执行文件')
   const names = value === 'maa' ? ['maa', 'maa-cli'] : [value]
   const paths = isAbsolute(value) ? [value] : (process.env.PATH ?? '').split(delimiter).flatMap(directory => {
@@ -105,9 +106,9 @@ function maaProfileDirectory(files: PluginFiles) {
   return (context: OptionContext) => {
     let lookup = lookups.get(context)
     if (!lookup) {
-      const { config } = context
-      lookup = config.mode === 'native' ? Promise.resolve(null)
-        : maaConfigReader(files, {}, maaInstallation(config), undefined, undefined, context.signal).root().then(root => join(root, 'profiles'))
+      const { config, installation } = context
+      lookup = installation?.kind !== maaCliKind ? Promise.resolve(null)
+        : maaConfigReader(files, {}, maaInstallation(installation, config), undefined, undefined, context.signal).root().then(root => join(root, 'profiles'))
       lookups.set(context, lookup)
     }
     return lookup
@@ -279,7 +280,8 @@ async function maaAccountTags(files: PluginFiles, config: Input, account: Input)
   // Listing accounts must not launch maa-cli to locate or convert an external configuration.
   const root = optionalText(config, 'configRoot')
   if (root) {
-    const reader = maaConfigReader(files, {}, maaInstallation(config))
+    // Reads a JSON or YAML file only, so maa-cli itself is not needed here.
+    const reader = maaConfigReader(files, {}, { command: '', env: undefined })
     const task = await readLegacyTask(root, name, account, reader, false).catch(() => undefined)
     if (task) return maaTaskTags(task)
   }
@@ -291,7 +293,7 @@ async function legacyTaskForEditor(files: PluginFiles, script: Script, account: 
   try {
     const name = legacyTaskName(config, account)
     if (!name) return undefined
-    const reader = maaConfigReader(files, script, maaInstallation(config), undefined, script.cwd)
+    const reader = maaConfigReader(files, script, maaInstallation(script.installation, config), undefined, script.cwd)
     return await readLegacyTask(await reader.root(), name, account, reader)
   } catch {
     // A stale external configuration must not prevent opening or editing the account.
@@ -346,7 +348,7 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
   const config = record(script.adapterConfig) ?? {}
   const settings = account.taskSettings
   const legacyName = settings === undefined ? legacyTaskName(config, account) : undefined
-  const launch = launchMaa(config, account, '', address)
+  const launch = launchMaa(script.installation, config, account, '', address)
   const command = await commandPath(launch.command)
   const cwd = script.cwd ? await existingPath(script.cwd, 'MAA 工作目录', true) : undefined
   const env = launch.env
@@ -382,12 +384,12 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
 }
 
 async function validateMaaRun(files: PluginFiles, profileRoot: NativeProfileRoot, script: Script, signal?: AbortSignal) {
-  if (record(script.adapterConfig)?.mode === 'native') { await validateNative(profileRoot, script); return }
+  if (isNativeInstallation(script.installation)) { await validateNative(profileRoot, script); return }
   await resolveMaaRun(files, script, signal)
 }
 
 async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages: StageCatalog | undefined, script: Script, options: RunOptions) {
-  if (record(script.adapterConfig)?.mode === 'native') {
+  if (isNativeInstallation(script.installation)) {
     const fight = readMaaFight(record(script.accountConfig) ?? {})
     if (fight.candidates.length || fight.remainStage || fight.medicine || (fight.annihilation ?? 'Close') !== 'Close' || fight.series !== undefined) {
       options.log('原生模式下「理智作战」分组的设置不生效，由 MAA 自身的设置决定')
@@ -433,9 +435,8 @@ async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages
 function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' | 'account'): Input {
   const { type, config } = legacy
   if (type === 'MaaConfig' && scope === 'script') {
-    // The original always drove the Windows GUI from its install directory.
-    const path = optionalText(record(config.Info) ?? {}, 'Path')
-    return path && isAbsolute(path) ? { mode: 'native', guiCommand: join(path, 'MAA.exe') } : {}
+    // The original drove the Windows GUI from Info.Path; that directory is registered as a script program, not here.
+    return {}
   }
   if (type === 'MaaUserConfig' && scope === 'account') {
     const info = record(config.Info) ?? {}
@@ -449,7 +450,6 @@ function maaFromLegacy(legacy: { type: string; config: Input }, scope: 'script' 
   return {}
 }
 
-const programSection = '执行程序'
 const cliSection = 'maa-cli 选项'
 const taskSection = 'MAA 任务'
 const fightSection = '理智作战'
@@ -463,6 +463,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   observeLog: () => createMaaObserver(),
   fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
+  installation: { kinds: [maaCliKind, maaGuiKind], required: true },
   targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }] },
   notices: [{ key: 'six-star', title: '公招出六星', level: 'success', description: '自动公招出现六星干员时提醒' }],
   exceptions: [{
@@ -481,24 +482,21 @@ const spec: Omit<AdapterSpec, 'run'> = {
     reason: '常驻关卡没有可读的本地数据文件',
     scope: ['maa.stages'],
   }],
-  hostedScriptFields: ['mode', 'guiCommand', 'command', 'configRoot', 'dataRoot', 'profile'],
+  hostedScriptFields: ['configRoot', 'dataRoot', 'profile'],
   hostedAccountFields: ['taskSettings', ...maaFightKeys],
   gameClock: ({ account }) => maaGameClock(account),
   plans: {
     fromLegacy: (legacy, scope) => scope === 'plan' && legacy.type === 'MaaPlanConfig' ? maaPlanFromLegacy(legacy.config) : undefined,
   },
   scriptFields: [
-    { key: 'mode', label: '执行模式', kind: 'select', default: 'cli', section: programSection, options: [{ value: 'cli', label: 'maa-cli' }, { value: 'native', label: 'MAA.exe（原生窗口）' }] },
-    { key: 'guiCommand', label: '图形版 MAA.exe', kind: 'hostpath', section: programSection, visibleWhen: { key: 'mode', equals: 'native' }, hint: '保存托管后，在账号编辑页点击「用 MAA 编辑」。' },
-    { key: 'command', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 可执行文件（可留空使用 PATH）', kind: 'hostpath', section: programSection },
-    { key: 'configRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, section: cliSection },
-    { key: 'dataRoot', visibleWhen: { key: 'mode', equals: 'cli' }, label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, section: cliSection, hint: '选择包含 lib 和 resource 的目录。' },
-    { key: 'profile', visibleWhen: { key: 'mode', equals: 'cli' }, label: '设备配置名（可选）', section: cliSection,
+    { key: 'configRoot', label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, section: cliSection },
+    { key: 'dataRoot', label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, section: cliSection,
+      hint: '选择包含 lib 和 resource 的目录。自定义目录中的 MaaCore 不随脚本程序更新。' },
+    { key: 'profile', label: '设备配置名（可选）', section: cliSection,
       pattern: '(?!-)[^/\\\\:*?"<>|]*[^/\\\\:*?"<>|.]', patternHint: '不能以 - 开头或以 . 结尾，不能含 / \\ : * ? " < > |' },
   ],
   scriptSections: [
-    { title: programSection, description: '选择 maa-cli 或图形版 MAA 及其程序位置。' },
-    { title: cliSection, description: 'maa-cli 的配置、数据目录和设备配置，留空使用默认位置。', collapsed: true },
+    { title: cliSection, description: '仅在脚本程序为 maa-cli 时生效：配置、数据目录和设备配置，留空使用默认位置。图形版 MAA 保存托管后，在账号编辑页点击「用 MAA 编辑」。', collapsed: true },
   ],
   accountFields: [
     { key: 'loginAccount', label: '登录账号', section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
@@ -510,26 +508,21 @@ const spec: Omit<AdapterSpec, 'run'> = {
     { title: taskSection, description: '这个账号要执行的 MAA 任务及其参数。' },
     { title: fightSection, description: '理智作战的关卡与消耗，可在计划表中按天安排。在「MAA 任务」中启用理智作战后生效；原生模式（MAA.exe）下不生效，由 MAA 自身的设置决定。' },
   ],
-  prepare: async (input, previous) => {
-    const mode = input.mode ?? previous?.mode ?? 'cli'
-    if (mode === 'native') {
-      const guiCommand = await nativeProgram(input.guiCommand || previous?.guiCommand)
-      return { ...previous, mode, guiCommand, installRoot: dirname(guiCommand) }
+  prepare: async (input, previous, context) => {
+    const program = context?.installation
+    // `mode` follows the selected program; account tags only see the saved configuration.
+    if (isNativeInstallation(program)) {
+      await nativeProgram(maaGuiProgram(program!))
+      return { ...previous, mode: 'native' }
     }
-    if (mode !== 'cli') throw new Error('无效的 MAA 执行模式')
-    const rawCommand = optionalText(input, 'command')
-    const command = rawCommand ? await existingPath(rawCommand, 'maa-cli 可执行文件') : ''
-    if (command) {
-      if (!executableNames.includes(basename(command).toLowerCase())) throw new Error('请选择 maa-cli 的可执行文件')
-      await commandPath(command)
-    }
+    if (program) await commandPath(maaInstallation(program, {}).command)
     const rawConfigRoot = optionalText(input, 'configRoot')
     const configRoot = rawConfigRoot ? await existingPath(rawConfigRoot, 'maa-cli 配置目录', true) : ''
     const rawDataRoot = optionalText(input, 'dataRoot')
     const dataRoot = rawDataRoot ? await existingPath(rawDataRoot, 'MaaCore 数据目录', true) : ''
     const profile = optionalText(input, 'profile')
     if (profile) configName(profile, '设备配置')
-    return { ...(previous?.guiCommand ? { guiCommand: previous.guiCommand } : {}), mode, command, configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}), installRoot: dataRoot || configRoot || (isAbsolute(command) ? dirname(command) : undefined) }
+    return { mode: 'cli', configRoot, dataRoot, profile, ...(typeof previous?.task === 'string' ? { task: previous.task } : {}) }
   },
 }
 
@@ -543,7 +536,7 @@ export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot, st
     validateRun: (script, signal) => validateMaaRun(files, profileRoot, script, signal),
     run: (script, options) => runMaa(files, profileRoot, stages, script, options),
     async prepareAccount(script, input, previous = {}) {
-      if (record(script.adapterConfig)?.mode === 'native') return { ...previous }
+      if (isNativeInstallation(script.installation)) return { ...previous }
       const { task, taskOverrides, taskBase, taskSettings } = previous
       const settings = input.taskSettings ?? taskSettings
       if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }

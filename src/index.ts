@@ -6,8 +6,11 @@ import { mergeHostedMaaSettings, readHostedMaaSettings } from './shared/game-plu
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
-import { nativeAccountStatus, nativeProgram, openNativeAccount, restoreNativeAccount } from './native-maa.ts'
+import { isNativeInstallation, maaCliKind, maaGuiKind, nativeAccountStatus, openNativeAccount, restoreNativeAccount, scriptGuiProgram } from './native-maa.ts'
 import { createNativeProfileRoot } from './native-profiles.ts'
+import { maaCliProvider, maaGuiProvider } from './maa-program.ts'
+import type { Environment } from '@auto-mas/plugin-sdk/server/environment'
+import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -18,8 +21,17 @@ export default function createFeature(runtime: FeatureRuntime) {
   let stageRegistry: UiRegistry | undefined
   const maa = createMaa(files, profileRoot, async server => stageRegistry?.resolveOptions('maa.stages', { values: { server } }))
   return adapterFeature(maa, { icon: new URL('./assets/maa.png', import.meta.url), apply(ctx) {
+    ctx.inject(['mas.environment'], scope => {
+      const environment = scope.get('mas.environment') as Environment
+      scope.effect(() => environment.installations.register(maaGuiKind, maaGuiProvider))
+      scope.effect(() => environment.installations.register(maaCliKind, maaCliProvider(files)))
+    })
     ctx.inject(['mas.ui', 'mas.scripts'], scope => {
       const scripts = scope.get('mas.scripts') as ScriptManager
+      const withProgram = <T extends Script>(script: T): T => {
+        const installation = script.installationId ? scripts.installation(script.installationId) : undefined
+        return installation ? { ...script, installation } : script
+      }
       const ui = scope.get('mas.ui') as UiRegistry
       scope.effect(() => {
         stageRegistry = ui
@@ -30,15 +42,17 @@ export default function createFeature(runtime: FeatureRuntime) {
         hosted: { read: readHostedMaaSettings, merge: mergeHostedMaaSettings },
       })
       const nativeAccount = (input: Record<string, unknown>) => {
-        const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const saved = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const script = saved && withProgram(saved)
         const account = typeof input.accountId === 'string' && scripts.getAccount(input.accountId)
-        if (!script || script.adapter !== maa.id || script.adapterConfig?.mode !== 'native' || !account || account.scriptId !== script.id) {
+        if (!script || script.adapter !== maa.id || !isNativeInstallation(script.installation) || !account || account.scriptId !== script.id) {
           throw new Error('请选择原生模式托管下的已保存账号')
         }
         return { script, account }
       }
       ui.scope(scope, undefined, { 'maa.task.settings': async (input, actor, isCurrent) => {
-        const script = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const saved = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
+        const script = saved && withProgram(saved)
         if (!script || script.adapter !== maa.id) throw new Error('未找到对应的 MAA 托管')
         const account = typeof input.accountId === 'string' ? scripts.getAccount(input.accountId) : undefined
         if (input.accountId !== undefined && (!account || account.scriptId !== script.id)) throw new Error('账号不属于该托管')
@@ -50,7 +64,7 @@ export default function createFeature(runtime: FeatureRuntime) {
         const canRead = () => isCurrent?.() !== false && (managesWorkspace() || (!!account && access?.allows(actor, edit)))
         if (!canRead()) throw new Error('无法读取此账号的任务设置')
         try {
-          if (script.adapterConfig?.mode === 'native') {
+          if (isNativeInstallation(script.installation)) {
             const canOpen = actor?.role === 'admin' && input.businessOnly !== true
             const status = account ? await nativeAccountStatus(profileRoot, script, account.id, canOpen) : { configured: false }
             if (!canRead()) throw new Error('托管授权已变更')
@@ -66,7 +80,7 @@ export default function createFeature(runtime: FeatureRuntime) {
       } }, { 'maa.native.open': async (input, actor, isCurrent) => {
         if (actor?.role !== 'admin') throw new Error('请使用管理员账号打开后端桌面窗口')
         const { script, account } = nativeAccount(input)
-        const command = await nativeProgram(script.adapterConfig?.guiCommand)
+        const command = await scriptGuiProgram(script)
         if (isCurrent?.() === false) throw new Error('授权已变更')
         const runner = scope.get('mas.runner') as Runner
         const release = runner.claimInstallation(dirname(command))
@@ -78,7 +92,7 @@ export default function createFeature(runtime: FeatureRuntime) {
       }, 'maa.native.restore': async (input, actor, isCurrent) => {
         if (actor?.role !== 'admin') throw new Error('请使用管理员账号恢复原生配置')
         const { script, account } = nativeAccount(input)
-        const command = await nativeProgram(script.adapterConfig?.guiCommand)
+        const command = await scriptGuiProgram(script)
         if (isCurrent?.() === false) throw new Error('授权已变更')
         const runner = scope.get('mas.runner') as Runner
         const release = runner.claimInstallation(dirname(command))

@@ -6,6 +6,7 @@ import { migratedInstallationStamp, type NativeProfileRoot } from './native-prof
 import { listConfigBackups, restoreConfigBackup, snapshotConfig } from './native-config-backups.ts'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Script } from '@auto-mas/plugin-sdk/server/execution'
+import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
 import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
@@ -13,6 +14,21 @@ import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plug
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
 export function targetSerial(target: RunTarget | undefined) {
   return target?.kind === 'emulator' ? target.adb.serial : undefined
+}
+
+/** Script program kinds: the Windows GUI drives native mode, maa-cli the managed task mode. */
+export const maaGuiKind = 'maa-gui'
+export const maaCliKind = 'maa-cli'
+
+/** The MAA.exe of a registered `maa-gui` installation. */
+export const maaGuiProgram = (installation: Pick<InstallationSnapshot, 'path'>) => join(installation.path, 'MAA.exe')
+
+export const isNativeInstallation = (installation: Pick<InstallationSnapshot, 'kind'> | undefined) => installation?.kind === maaGuiKind
+
+/** MAA.exe of the script's program; throws unless it is a registered `maa-gui` installation. */
+export function scriptGuiProgram(script: Pick<Script, 'installation'>) {
+  if (!isNativeInstallation(script.installation)) throw new Error('请在托管配置中选择 MAA（图形版）脚本程序')
+  return nativeProgram(maaGuiProgram(script.installation!))
 }
 
 export async function nativeProgram(value: unknown) {
@@ -143,7 +159,7 @@ async function restoreEditorConfig(root: string, editor: string) {
 }
 
 export async function openNativeAccount(profileRoot: NativeProfileRoot, script: Script, accountId: string, seed: unknown, release: () => void, isCurrent?: () => boolean) {
-  const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
+  const command = await scriptGuiProgram(script)
   const root = await profileRoot(script.id, accountId)
   const editor = join(root, 'editor'), exe = join(editor, 'MAA.exe')
   await assertWindowsProgramIdle(exe, AbortSignal.timeout(10000))
@@ -191,7 +207,7 @@ export async function restoreNativeAccount(profileRoot: NativeProfileRoot, scrip
 }
 
 export async function validateNative(profileRoot: NativeProfileRoot, script: Script) {
-  const command = await nativeProgram((script.adapterConfig as { guiCommand?: unknown } | undefined)?.guiCommand)
+  const command = await scriptGuiProgram(script)
   const root = await profileRoot(script.id, script.accountId)
   const editor = join(root, 'editor')
   if (!await exists(join(editor, 'config', 'gui.new.json')) && !await exists(join(root, 'saved-config', 'gui.new.json'))) throw new Error('请先在该账号点击「用 MAA 编辑」，保存任务并退出窗口')
