@@ -2,24 +2,47 @@ import { execFile } from 'node:child_process'
 import { chmod, copyFile, readdir, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import type { InstallationProvider } from '@auto-mas/plugin-sdk/server/environment'
+import { fileVersion, type GithubResource, type InstallationProvider } from '@auto-mas/plugin-sdk/server/environment'
+import { compareMirrorVersions, hostMirrorPlatform } from '@auto-mas/plugin-sdk/server/mirrorchyan'
 import { runProcess } from '@auto-mas/plugin-sdk/server/execution'
 import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
 import { cliDirectories, commandPath } from './shared/game-plugins/maa.ts'
 import { maaGuiProgram, nativeProgram } from './native-maa.ts'
+import { assertWindowsProgramIdle } from './shared/game-plugins/native.ts'
 
 /**
- * MAA 的两类脚本程序。图形版 MAA.exe 自带更新（含 Mirror酱），宿主只登记目录；
- * maa-cli 由宿主从 GitHub 更新可执行文件，并在每次更新检查后运行 `maa update` 更新 MaaCore 和资源。
+ * MAA 的两类脚本程序。图形版 MAA.exe 自带更新，默认不由宿主更新；用户可改为由宿主从 Mirror酱或 GitHub 更新，
+ * 此时应关闭 MAA 自己的自动更新，避免两边同时写入。maa-cli 由宿主从 GitHub 更新可执行文件，
+ * 并在每次更新检查后运行 `maa update` 更新 MaaCore 和资源。
  */
 const exec = promisify(execFile)
 
+const guiRelease: GithubResource = { repository: 'MaaAssistantArknights/MaaAssistantArknights', asset: name => /^MAA-v[\w.-]+-win-x64\.zip$/iu.test(name) }
+
+/** MAA.exe 的产品版本，去掉构建元数据（如 v5.12.3+g1234567）。 */
+async function guiVersion(path: string) {
+  const version = await fileVersion(maaGuiProgram({ path }))
+  return version?.replace(/\+.*$/u, '').trim() || undefined
+}
+
 export const maaGuiProvider: InstallationProvider = {
   label: 'MAA（图形版）', pathKind: 'directory',
-  pathHint: '选择包含 MAA.exe 的安装目录。图形版由 MAA 自行更新（可在 MAA 设置中填写 Mirror酱 CDK）。',
+  pathHint: '选择包含 MAA.exe 的安装目录。默认由 MAA 自行更新；改由宿主更新时请关闭 MAA 设置中的自动更新。',
   async inspect(path) {
     await nativeProgram(maaGuiProgram({ path }))
-    return { name: 'MAA' }
+    return { name: 'MAA', version: await guiVersion(path) }
+  },
+  defaultSource: 'none',
+  mirrorchyan: () => ({ rid: 'MAA', platform: hostMirrorPlatform() }),
+  github: () => guiRelease,
+  compareVersions: compareMirrorVersions,
+  catalog: [{ id: 'maa', label: 'MAA（图形版）', description: '明日方舟小助手 Windows 图形版',
+    mirrorchyan: { rid: 'MAA', platform: hostMirrorPlatform() }, github: guiRelease }],
+  // MAA 的用户配置、日志与缓存。
+  preserve: ['config', 'debug', 'cache'],
+  async install(installation, artifact, context) {
+    await assertWindowsProgramIdle(maaGuiProgram(installation), context.signal)
+    await context.installArchive(artifact.file, artifact.type)
   },
 }
 
