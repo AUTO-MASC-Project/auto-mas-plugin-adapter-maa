@@ -9,8 +9,8 @@ import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
 import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
-import { nativeTaskQueue, type NativeOverrides } from './native-fight.ts'
-import { knownClientType } from './shared/game-plugins/maa-managed-tasks.ts'
+import { nativeTaskQueue, type NativeOverrides, type NativeStartUp } from './native-fight.ts'
+import { knownClientType, managedMaaTaskField } from './shared/game-plugins/maa-managed-tasks.ts'
 import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
 
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
@@ -56,16 +56,23 @@ async function savedConfig(root: string) {
 }
 
 /** The task queue and game server of the account's MAA configuration, undefined before MAA saved one. */
-export async function nativeAccountConfig(profileRoot: NativeProfileRoot, scriptId: string, accountId: string): Promise<{ tasks: unknown[]; client?: string } | undefined> {
+export async function nativeAccountConfig(profileRoot: NativeProfileRoot, scriptId: string, accountId: string): Promise<{ tasks: unknown[] } & NativeStartUp | undefined> {
   try {
     const config = await savedConfig(await profileRoot(scriptId, accountId))
     const doc = await readJson(join(config, 'gui.new.json'))
     const selected = doc.Configurations?.[doc.Current || 'Default']
     if (!Array.isArray(selected?.TaskQueue)) return
     const legacy = await readJson(join(config, 'gui.json')).catch(() => undefined)
-    return { tasks: selected.TaskQueue, client: knownClientType(selected.Gui?.RuntimeSettings?.ClientType)
-      ?? knownClientType(legacy?.Configurations?.[legacy.Current || 'Default']?.['Start.ClientType']) }
+    const old = legacy?.Configurations?.[legacy.Current || 'Default']
+    const runtime = selected.Gui?.RuntimeSettings
+    return { tasks: selected.TaskQueue, client: knownClientType(runtime?.ClientType) ?? knownClientType(old?.['Start.ClientType']) }
   } catch { return }
+}
+
+/** The game server override in MAA's own spelling: a client type name, or the number older versions store (0 is the official server). */
+function clientTypeValue(current: unknown, value: string) {
+  if (typeof current === 'string') return value
+  if (typeof current === 'number' && value === 'Official') return 0
 }
 
 async function copyProgram(command: string, target: string) {
@@ -99,16 +106,23 @@ async function configureWindow(directory: string, run?: Script, address?: string
   const config = join(directory, 'config')
   const modern = join(config, 'gui.new.json')
   const legacy = join(config, 'gui.json')
+  const { client_type: clientType, start_game_enabled: startGame } = overrides?.tasks.StartUp ?? {}
   let officialClient = false
+  let clientWritten = false
   if (await exists(legacy)) {
     const doc = await readJson(legacy)
     const selected = doc.Configurations?.[doc.Current || 'Default']
     if (selected) {
       selected['Start.RunDirectly'] = run ? 'True' : 'False'
       selected['Start.OpenEmulatorAfterLaunch'] = 'False'
+      if (run && typeof clientType === 'string' && typeof selected['Start.ClientType'] === 'string') {
+        selected['Start.ClientType'] = clientType
+        clientWritten = true
+      }
       officialClient = selected['Start.ClientType'] === 'Official'
       if (run) {
-        selected['Start.StartGame'] = 'True'
+        // Unattended runs start the game unless the account's 自动启动游戏 says otherwise.
+        selected['Start.StartGame'] = typeof startGame === 'boolean' && !startGame ? 'False' : 'True'
         selected['MainFunction.PostActions'] = '8'
         if (address) Object.assign(selected, { 'Connect.Address': address, 'Connect.AutoDetect': 'False', 'Connect.AlwaysAutoDetect': 'False' })
       }
@@ -130,7 +144,19 @@ async function configureWindow(directory: string, run?: Script, address?: string
     if (overrides) selected.TaskQueue = nativeTaskQueue(selected.TaskQueue, overrides, log)
     const tasks = selected.TaskQueue
     if (!tasks.some((task: { IsEnable?: unknown } | null) => task && task.IsEnable !== false)) throw new Error('没有启用任何 MAA 任务，请在账号的「MAA 任务」或原生窗口中启用至少一项')
-    Object.assign(gui.RuntimeSettings ??= {}, { StartGame: true })
+    const runtime = gui.RuntimeSettings ??= {}
+    // Unattended runs start the game unless the account's 自动启动游戏 says otherwise.
+    runtime.StartGame = typeof startGame === 'boolean' ? startGame : true
+    if (typeof clientType === 'string' && Object.hasOwn(runtime, 'ClientType')) {
+      const value = clientTypeValue(runtime.ClientType, clientType)
+      if (value !== undefined) {
+        runtime.ClientType = value
+        clientWritten = true
+      }
+    }
+    if (typeof clientType === 'string' && !clientWritten) {
+      log?.(`「开始唤醒 · ${managedMaaTaskField('StartUp', 'client_type')}」本次未能写入：MAA 中没有这一项或格式不同`)
+    }
     gui.PostActions = 8 // ExitSelf
     if (address) Object.assign(gui.ConnectSettings ??= {}, { Address: address, AutoDetect: false, AlwaysAutoDetect: false })
     if (run.loginAccount) {

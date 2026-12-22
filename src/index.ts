@@ -1,7 +1,8 @@
 import { adapterFeature } from '@auto-mas/plugin-sdk/server/adapters'
 import type { FeatureRuntime } from '@auto-mas/plugin-sdk/server/features'
 import { createMaa, maaTaskSettings } from './shared/game-plugins/maa.ts'
-import { describeNativeTasks, mergeMaaSettingsFor, readMaaSettingsFor, startUpLevel } from './shared/game-plugins/maa-managed-tasks.ts'
+import { mergeMaaSettingsFor, readMaaSettingsFor, startUpLevel } from './shared/game-plugins/maa-managed-tasks.ts'
+import { describeNativeTasks } from './native-fight.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
@@ -57,17 +58,20 @@ export default function createFeature(runtime: FeatureRuntime) {
         if (input.accountId !== undefined && (!account || account.scriptId !== script.id)) throw new Error('账号不属于该托管')
         const level = actor?.level ?? 1
         const checkCurrent = () => { if (isCurrent?.() === false) throw new Error('托管授权已变更') }
+        // StartUp belongs to who maintains the environment (readMaaSettingsFor / mergeMaaSettingsFor).
+        const forLevel = <T extends { tasks: { key: string }[] }>(settings: T): T =>
+          level < startUpLevel ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
         try {
           if (isNativeInstallation(script.installation)) {
             const canOpen = level >= 4
             const status = account ? await nativeAccountStatus(profileRoot, script, account.id, canOpen) : { configured: false }
             const config = account ? await nativeAccountConfig(profileRoot, script.id, account.id) : undefined
             checkCurrent()
-            return { native: true, tasks: describeNativeTasks(config?.tasks ?? []), canOpen, ...status }
+            return forLevel({ native: true, tasks: config ? describeNativeTasks(config.tasks, config) : [], canOpen, ...status })
           }
           const settings = await maaTaskSettings(files, script, account)
           checkCurrent()
-          return level < startUpLevel ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
+          return forLevel(settings)
         } catch (error) {
           // Messages may name files on the host.
           if (level >= 4) throw error

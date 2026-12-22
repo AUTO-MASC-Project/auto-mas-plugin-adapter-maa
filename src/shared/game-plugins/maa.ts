@@ -17,10 +17,9 @@ import { configName, existingPath, optionalText } from './native.ts'
 import { profileOption, profileSource } from '@auto-mas/plugin-sdk/server/profile-options'
 import type { OptionContext, OptionSourceSpec } from '@auto-mas/plugin-sdk/server/option-sources'
 import type { FieldOption, OptionResult } from '@auto-mas/plugin-sdk/server/fields'
-import { applyMaaOverrides } from './maa-task-settings.ts'
 import {
-  compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaGameClock, maaPlanFromLegacy, maaTaskTags,
-  migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, taskSwitches, withClientType, type MaaFight,
+  compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaGameClock, maaPlanFromLegacy, maaTaskOverrides, maaTaskTags,
+  maaTemplateClient, migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, type MaaFight,
 } from './maa-managed-tasks.ts'
 import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
 import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
@@ -121,8 +120,10 @@ const stageFeed = 'https://api.maa.plus/MaaAssistantArknights/api/gui/StageActiv
 async function stageServer({ values, account, script, installation }: OptionContext, profileRoot: NativeProfileRoot) {
   const native = !values.server && account && script && isNativeInstallation(installation)
     ? (await nativeAccountConfig(profileRoot, script.id, account.id))?.client : undefined
+  // The StartUp override wins over the server MAA itself uses.
   const server = typeof values.server === 'string' && values.server ? values.server
-    : native ?? maaClientType({ ...record(account?.accountConfig), ...values.taskSettings !== undefined ? { taskSettings: values.taskSettings } : {} })
+    : maaClientType({ ...record(account?.accountConfig), ...native ? { maaClient: native } : {},
+      ...values.taskSettings !== undefined ? { taskSettings: values.taskSettings } : {} })
   return server === 'Bilibili' ? 'Official' : server
 }
 
@@ -259,30 +260,32 @@ function maaConfigReader(files: PluginFiles, script: Pick<Script, 'env'>, instal
   return { root, readConfig }
 }
 
-async function readLegacyTask(root: string, name: string, account: Input, reader: ReturnType<typeof maaConfigReader>, allowCliConversion = true) {
+/** The account's task file, the template of its maa-cli runs; read again each time, so edits to the file apply. */
+async function readLegacyTask(root: string, name: string, reader: ReturnType<typeof maaConfigReader>, allowCliConversion = true) {
   const path = await findConfig(join(root, 'tasks'), name, '旧版 MAA 任务配置', false)
   if (!path || (!allowCliConversion && extname(path) === '.toml')) return undefined
   const task = await reader.readConfig(path, '旧版 MAA 任务配置')
   if (!Array.isArray(task.tasks)) throw new Error('旧版 MAA 任务配置缺少任务列表')
-  return account.taskOverrides === undefined ? task : applyMaaOverrides(name, task, account.taskOverrides)
+  return task
 }
 
 async function maaAccountTags(files: PluginFiles, config: Input, account: Input) {
   if (config.mode === 'native') return [{ text: 'MAA 原生', tone: 'info' as const }]
-  const name = account.taskSettings === undefined && legacyTaskName(config, account)
-  if (!name) {
-    const fight = readMaaFight(account)
-    return maaTaskTags(compileManagedMaaTasks(account.taskSettings, record(account.taskBase), staticMaaFight(fight)),
-      fight.candidates.slice(1).map(candidate => candidate.stage))
-  }
+  const name = legacyTaskName(config, account)
+  const fight = readMaaFight(account)
+  const alternates = fight.candidates.slice(1).map(candidate => candidate.stage)
+  if (!name) return maaTaskTags(compileManagedMaaTasks(account.taskSettings, undefined, staticMaaFight(fight)), alternates)
 
   // Listing accounts must not launch maa-cli to locate or convert an external configuration.
   const root = optionalText(config, 'configRoot')
   if (root) {
     // Reads a JSON or YAML file only, so maa-cli itself is not needed here.
     const reader = maaConfigReader(files, {}, { command: '', env: undefined })
-    const task = await readLegacyTask(root, name, account, reader, false).catch(() => undefined)
-    if (task) return maaTaskTags(task)
+    const task = await readLegacyTask(root, name, reader, false).catch(() => undefined)
+    if (task) {
+      try { return maaTaskTags(compileManagedMaaTasks(account.taskSettings, task, staticMaaFight(fight)), alternates) }
+      catch { return maaTaskTags(task) }
+    }
   }
   return [{ text: '任务：外部配置', tone: 'info' as const }]
 }
@@ -293,18 +296,23 @@ async function legacyTaskForEditor(files: PluginFiles, script: Script, account: 
     const name = legacyTaskName(config, account)
     if (!name) return undefined
     const reader = maaConfigReader(files, script, maaInstallation(script.installation, config), undefined, script.cwd)
-    return await readLegacyTask(await reader.root(), name, account, reader)
+    return await readLegacyTask(await reader.root(), name, reader)
   } catch {
     // A stale external configuration must not prevent opening or editing the account.
     return undefined
   }
 }
 
+/**
+ * The task editor's rows. An account with a task file shows the file read now (the template, `template: 'file'`); the
+ * editor draws the saved overrides over it. `template: 'unreadable'` means the file exists by name but cannot be read here.
+ */
 export async function maaTaskSettings(files: PluginFiles, script: Script, selected?: Account) {
   const account = record(selected?.accountConfig) ?? {}
   const settings = account.taskSettings
-  const base = settings === undefined ? await legacyTaskForEditor(files, script, account) : record(account.taskBase)
-  return { ...describeManagedMaaTasks(settings, base), ...(base && settings === undefined ? { legacy: true } : {}) }
+  const named = legacyTaskName(record(script.adapterConfig) ?? {}, account)
+  const base = named ? await legacyTaskForEditor(files, script, account) : undefined
+  return { ...describeManagedMaaTasks(settings, base), ...named ? { template: base ? 'file' : 'unreadable' } : {} }
 }
 
 /** Reads the MAA stage catalog of a server: the `maa.stages` option source. */
@@ -346,7 +354,7 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
   const account = record(script.accountConfig) ?? {}
   const config = record(script.adapterConfig) ?? {}
   const settings = account.taskSettings
-  const legacyName = settings === undefined ? legacyTaskName(config, account) : undefined
+  const legacyName = legacyTaskName(config, account)
   const launch = launchMaa(script.installation, config, account, '', address)
   const command = await commandPath(launch.command)
   const cwd = script.cwd ? await existingPath(script.cwd, 'MAA 工作目录', true) : undefined
@@ -372,12 +380,11 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
       if (path && isAbsolute(path) && !await isFile(path)) throw new Error('MAA 设备配置里的 ADB 程序不存在')
     }
   }
-  const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, account, reader) : undefined
+  const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, reader) : undefined
+  if (legacyName && !legacyTask) log?.(`找不到 MAA 任务文件「${legacyName}」，本次按 MASC 的任务设置运行`)
   const configured = fight ?? staticMaaFight(readMaaFight(account))
-  if (legacyTask && (configured.stage !== undefined || configured.remainStage || (configured.annihilation ?? 'Close') !== 'Close')) {
-    log?.('账号使用外部 MAA 任务文件，理智作战的关卡、剩余理智关卡和剿灭作战设置不生效')
-  }
-  const task = legacyTask ?? compileManagedMaaTasks(settings, record(account.taskBase), configured, log)
+  // The task file is the template; the account's task settings and Fight fields override it key by key.
+  const task = compileManagedMaaTasks(settings, legacyTask, configured, log)
   const loginAccount = optionalText(script, 'loginAccount')
   return { command, args: launch.args, cwd, env, loginAccount, task: loginAccount ? withLoginSelector(task, loginAccount) : task }
 }
@@ -391,11 +398,11 @@ async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages
   if (isNativeInstallation(script.installation)) {
     const saved = record(script.accountConfig) ?? {}
     const native = script.accountId ? await nativeAccountConfig(profileRoot, script.id, script.accountId) : undefined
-    const account: Input = { ...saved, taskSettings: withClientType(saved.taskSettings, native?.client) }
+    const account: Input = { ...saved, ...native?.client ? { maaClient: native.client } : {} }
     // The host counted the day by the server known when the account was saved.
     const day = maaClientType(account) === maaClientType(saved) ? script.day : undefined
     const fight = await todayFight({ ...script, accountConfig: account, day }, stages, options.log)
-    return runNative(profileRoot, script, options, { fight, switches: taskSwitches(account.taskSettings) })
+    return runNative(profileRoot, script, options, { fight, tasks: maaTaskOverrides(saved.taskSettings) })
   }
   const fight = await todayFight(script, stages, options.log)
   const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target), fight, options.log)
@@ -470,7 +477,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   exceptions: [{
     kind: 'ui.editor',
     summary: 'MAA 任务配置由插件自带的编辑器编辑',
-    reason: '按任务分组的覆盖项、沿用旧版任务文件时只能覆盖其中可编辑的参数，以及原生模式下在后端打开 MAA 和按时间恢复备份，无法用声明式字段表达',
+    reason: '按任务分组的覆盖项（显示 MAA 配置或任务文件这一模板中的值，可逐任务清除覆盖），以及原生模式下在后端打开 MAA 和按时间恢复模板备份，无法用声明式字段表达',
     scope: ['taskSettings'],
   }, {
     kind: 'option.cloud',
@@ -505,7 +512,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   ],
   accountSections: [
     { title: taskSection, level: 2, description: '这个账号要执行的 MAA 任务及其参数。' },
-    { title: fightSection, level: 2, description: '理智作战的关卡与消耗，可在计划表中按天安排。在「MAA 任务」中启用理智作战后生效。使用图形版 MAA 时，留空的项沿用 MAA 中的设置。' },
+    { title: fightSection, level: 2, description: '理智作战的关卡与消耗，可在计划表中按天安排，理智作战启用时生效。使用图形版 MAA 或任务文件时，填写的项优先，留空的项沿用 MAA。' },
   ],
   prepare: async (input, previous, context) => {
     const program = context?.installation
@@ -535,21 +542,25 @@ export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot, st
     validateRun: (script, signal) => validateMaaRun(files, profileRoot, script, signal),
     run: (script, options) => runMaa(files, profileRoot, stages, script, options),
     async prepareAccount(script, input, previous = {}, accountId) {
-      const { task, taskOverrides, taskBase, taskSettings } = previous
-      const settings = input.taskSettings ?? taskSettings
+      // `task` names the account's task file, the template of its maa-cli runs; it is not an editable field.
+      const { task } = previous
+      const settings = input.taskSettings ?? previous.taskSettings
+      const fight = readMaaFight(input)
+      const normalized = settings === undefined ? undefined : normalizeManagedMaaSettings(settings)
+      // `maaClient` is the template's server when the account was saved, for the game clock only; runs read it again.
+      let maaClient: unknown = previous.maaClient
       if (isNativeInstallation(script.installation)) {
-        readMaaFight(input)
         const native = accountId ? await nativeAccountConfig(profileRoot, script.id, accountId) : undefined
-        const kept = Object.fromEntries(Object.entries({ task, taskOverrides, taskBase }).filter(([, value]) => value !== undefined))
-        // Without a server from MAA an account that never had task settings keeps following its original task file under maa-cli.
-        const next = taskBase === undefined && settings === undefined && legacyTaskName(record(script.adapterConfig) ?? {}, previous) ? undefined : withClientType(settings, native?.client)
-        return { ...input, ...kept, ...next === undefined ? {} : { taskSettings: next } }
+        maaClient = native?.client ?? maaClient
+      } else if (legacyTaskName(record(script.adapterConfig) ?? {}, previous)) {
+        const base = await legacyTaskForEditor(files, script, previous)
+        if (base) maaClient = maaTemplateClient(base) ?? maaClient
+        if (normalized !== undefined) compileManagedMaaTasks(normalized, base, staticMaaFight(fight))
+      } else if (normalized !== undefined) {
+        compileManagedMaaTasks(normalized, undefined, staticMaaFight(fight))
       }
-      if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }
-      const normalized = normalizeManagedMaaSettings(settings)
-      const base = taskSettings === undefined ? await legacyTaskForEditor(files, script, previous) : record(taskBase)
-      compileManagedMaaTasks(normalized, base, staticMaaFight(readMaaFight(input)))
-      return { ...input, taskSettings: normalized, ...(base ? { taskBase: base } : {}) }
+      return { ...input, ...task !== undefined ? { task } : {}, ...normalized !== undefined ? { taskSettings: normalized } : {},
+        ...typeof maaClient === 'string' ? { maaClient } : {} }
     },
   }
 }
