@@ -9,6 +9,8 @@ import type { Script } from '@auto-mas/plugin-sdk/server/execution'
 import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
 import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-lifecycle'
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
+import { nativeTaskQueue, type NativeOverrides } from './native-fight.ts'
+import { knownClientType } from './shared/game-plugins/maa-managed-tasks.ts'
 import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
 
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
@@ -47,6 +49,25 @@ export async function nativeAccountStatus(profileRoot: NativeProfileRoot, script
   return { configured: await exists(join(root, 'editor')), ...(canOpen ? { backups: await listConfigBackups(root) } : {}) }
 }
 
+/** The account's saved MAA configuration. During a run the editor directory holds the run's copy instead. */
+async function savedConfig(root: string) {
+  const saved = join(root, 'saved-config')
+  return await exists(saved) ? saved : join(root, 'editor', 'config')
+}
+
+/** The task queue and game server of the account's MAA configuration, undefined before MAA saved one. */
+export async function nativeAccountConfig(profileRoot: NativeProfileRoot, scriptId: string, accountId: string): Promise<{ tasks: unknown[]; client?: string } | undefined> {
+  try {
+    const config = await savedConfig(await profileRoot(scriptId, accountId))
+    const doc = await readJson(join(config, 'gui.new.json'))
+    const selected = doc.Configurations?.[doc.Current || 'Default']
+    if (!Array.isArray(selected?.TaskQueue)) return
+    const legacy = await readJson(join(config, 'gui.json')).catch(() => undefined)
+    return { tasks: selected.TaskQueue, client: knownClientType(selected.Gui?.RuntimeSettings?.ClientType)
+      ?? knownClientType(legacy?.Configurations?.[legacy.Current || 'Default']?.['Start.ClientType']) }
+  } catch { return }
+}
+
 async function copyProgram(command: string, target: string) {
   const source = dirname(command)
   if ((resolve(target) + sep).toLowerCase().startsWith((resolve(source) + sep).toLowerCase())) throw new Error('请从独立的 MAA 安装目录选择程序')
@@ -74,7 +95,7 @@ async function saveJson(path: string, value: unknown) {
 }
 
 // Older WPF versions keep the task queue in gui.new.json and the launch flags as strings in gui.json.
-async function configureWindow(directory: string, run?: Script, address?: string) {
+async function configureWindow(directory: string, run?: Script, address?: string, overrides?: NativeOverrides, log?: (line: string) => void) {
   const config = join(directory, 'config')
   const modern = join(config, 'gui.new.json')
   const legacy = join(config, 'gui.json')
@@ -105,13 +126,15 @@ async function configureWindow(directory: string, run?: Script, address?: string
   const gui = selected.Gui ??= {}
   Object.assign(gui.StartUpSettings ??= {}, { RunDirectly: !!run, StartEmulator: false })
   if (run) {
+    if (!Array.isArray(selected.TaskQueue)) throw new Error('请在原生窗口中启用至少一项任务并保存')
+    if (overrides) selected.TaskQueue = nativeTaskQueue(selected.TaskQueue, overrides, log)
     const tasks = selected.TaskQueue
-    if (!Array.isArray(tasks) || !tasks.some(task => task && task.IsEnable !== false)) throw new Error('请在原生窗口中启用至少一项任务并保存')
+    if (!tasks.some((task: { IsEnable?: unknown } | null) => task && task.IsEnable !== false)) throw new Error('没有启用任何 MAA 任务，请在账号的「MAA 任务」或原生窗口中启用至少一项')
     Object.assign(gui.RuntimeSettings ??= {}, { StartGame: true })
     gui.PostActions = 8 // ExitSelf
     if (address) Object.assign(gui.ConnectSettings ??= {}, { Address: address, AutoDetect: false, AlwaysAutoDetect: false })
     if (run.loginAccount) {
-      const startup = tasks.find(task => task?.TaskType === 'StartUp' && task.IsEnable !== false)
+      const startup = tasks.find((task: { TaskType?: unknown; IsEnable?: unknown } | null) => task?.TaskType === 'StartUp' && task.IsEnable !== false)
       if (!startup) throw new Error('指定登录账号时，请在原生配置启用开始唤醒任务')
       const official = gui.RuntimeSettings.ClientType === undefined ? officialClient : [0, 'Official'].includes(gui.RuntimeSettings.ClientType)
       startup.AccountName = official && /^\d{11}$/.test(run.loginAccount)
@@ -214,7 +237,7 @@ export async function validateNative(profileRoot: NativeProfileRoot, script: Scr
   return { command, root, editor }
 }
 
-export async function runNative(profileRoot: NativeProfileRoot, script: Script, options: RunOptions) {
+export async function runNative(profileRoot: NativeProfileRoot, script: Script, options: RunOptions, overrides?: NativeOverrides) {
   const { command, root, editor } = await validateNative(profileRoot, script)
   await assertWindowsProgramIdle(join(editor, 'MAA.exe'), options.signal)
   await restoreEditorConfig(root, editor)
@@ -224,7 +247,7 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
   let mounted = false
   try {
     await copyTree(config, join(temp, 'config'))
-    await configureWindow(temp, script, targetSerial(options.target))
+    await configureWindow(temp, script, targetSerial(options.target), overrides, options.log)
     options.signal.throwIfAborted()
     await rename(config, join(root, 'saved-config'))
     mounted = true
