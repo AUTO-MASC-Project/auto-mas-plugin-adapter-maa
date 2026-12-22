@@ -1,12 +1,11 @@
 import { adapterFeature } from '@auto-mas/plugin-sdk/server/adapters'
-import type { AccessService } from '@auto-mas/plugin-sdk/server/access'
 import type { FeatureRuntime } from '@auto-mas/plugin-sdk/server/features'
 import { createMaa, maaTaskSettings } from './shared/game-plugins/maa.ts'
-import { mergeHostedMaaSettings, readHostedMaaSettings } from './shared/game-plugins/maa-managed-tasks.ts'
+import { describeNativeTasks, mergeMaaSettingsFor, readMaaSettingsFor, startUpLevel } from './shared/game-plugins/maa-managed-tasks.ts'
 import type { ScriptManager } from '@auto-mas/plugin-sdk/server/script-manager'
 import type { UiRegistry } from '@auto-mas/plugin-sdk/server/ui'
 import type { Runner } from '@auto-mas/plugin-sdk/server/execution'
-import { isNativeInstallation, maaCliKind, maaGuiKind, nativeAccountStatus, openNativeAccount, restoreNativeAccount, scriptGuiProgram } from './native-maa.ts'
+import { isNativeInstallation, maaCliKind, maaGuiKind, nativeAccountConfig, nativeAccountStatus, openNativeAccount, restoreNativeAccount, scriptGuiProgram } from './native-maa.ts'
 import { createNativeProfileRoot } from './native-profiles.ts'
 import { maaCliProvider, maaGuiProvider } from './maa-program.ts'
 import type { Environment } from '@auto-mas/plugin-sdk/server/environment'
@@ -38,8 +37,8 @@ export default function createFeature(runtime: FeatureRuntime) {
         return () => { if (stageRegistry === ui) stageRegistry = undefined }
       })
       ui.fieldEditor(scope, 'maa-task-settings', {
-        root: fileURLToPath(new URL('./client/', import.meta.url)), entry: 'maa-task-settings.js', access: {},
-        hosted: { read: readHostedMaaSettings, merge: mergeHostedMaaSettings },
+        root: fileURLToPath(new URL('./client/', import.meta.url)), entry: 'maa-task-settings.js',
+        level: { read: readMaaSettingsFor, merge: mergeMaaSettingsFor },
       })
       const nativeAccount = (input: Record<string, unknown>) => {
         const saved = typeof input.scriptId === 'string' && scripts.get(input.scriptId)
@@ -56,29 +55,25 @@ export default function createFeature(runtime: FeatureRuntime) {
         if (!script || script.adapter !== maa.id) throw new Error('未找到对应的 MAA 托管')
         const account = typeof input.accountId === 'string' ? scripts.getAccount(input.accountId) : undefined
         if (input.accountId !== undefined && (!account || account.scriptId !== script.id)) throw new Error('账号不属于该托管')
-        const access = scope.get('mas.access') as AccessService | undefined
-        const target = { scriptId: script.id, ...(account ? { accountId: account.id } : {}) }
-        const workspace = { ...target, capability: 'workspace.manage' as const }
-        const edit = { ...target, capability: 'accounts.edit' as const }
-        const managesWorkspace = () => actor?.role !== 'user' || (!!access && 'accountLevel' in access && access.allows(actor, workspace))
-        const canRead = () => isCurrent?.() !== false && (managesWorkspace() || (!!account && access?.allows(actor, edit)))
-        if (!canRead()) throw new Error('无法读取此账号的任务设置')
+        const level = actor?.level ?? 1
+        const checkCurrent = () => { if (isCurrent?.() === false) throw new Error('托管授权已变更') }
         try {
           if (isNativeInstallation(script.installation)) {
-            const canOpen = actor?.role === 'admin' && input.businessOnly !== true
+            const canOpen = level >= 4
             const status = account ? await nativeAccountStatus(profileRoot, script, account.id, canOpen) : { configured: false }
-            if (!canRead()) throw new Error('托管授权已变更')
-            return { native: true, tasks: [], canOpen, ...status }
+            const config = account ? await nativeAccountConfig(profileRoot, script.id, account.id) : undefined
+            checkCurrent()
+            return { native: true, tasks: describeNativeTasks(config?.tasks ?? []), canOpen, ...status }
           }
           const settings = await maaTaskSettings(files, script, account)
-          if (!canRead()) throw new Error('托管授权已变更')
-          return !managesWorkspace() || input.businessOnly === true ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
+          checkCurrent()
+          return level < startUpLevel ? { ...settings, tasks: settings.tasks.filter(task => task.key !== 'StartUp') } : settings
         } catch (error) {
-          if (managesWorkspace()) throw error
+          // Messages may name files on the host.
+          if (level >= 4) throw error
           throw new Error('无法读取此账号的任务设置')
         }
-      } }, { 'maa.native.open': async (input, actor, isCurrent) => {
-        if (actor?.role !== 'admin') throw new Error('请使用管理员账号打开后端桌面窗口')
+      } }, { 'maa.native.open': async (input, _actor, isCurrent) => {
         const { script, account } = nativeAccount(input)
         const command = await scriptGuiProgram(script)
         if (isCurrent?.() === false) throw new Error('授权已变更')
@@ -89,8 +84,7 @@ export default function createFeature(runtime: FeatureRuntime) {
           return { backups, message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
         }
         catch (error) { release(); throw error }
-      }, 'maa.native.restore': async (input, actor, isCurrent) => {
-        if (actor?.role !== 'admin') throw new Error('请使用管理员账号恢复原生配置')
+      }, 'maa.native.restore': async (input, _actor, isCurrent) => {
         const { script, account } = nativeAccount(input)
         const command = await scriptGuiProgram(script)
         if (isCurrent?.() === false) throw new Error('授权已变更')
@@ -100,13 +94,8 @@ export default function createFeature(runtime: FeatureRuntime) {
           return { backups: await restoreNativeAccount(profileRoot, script, account.id, input.backupId, isCurrent) }
         } finally { release() }
       } }, {
-        queries: { 'maa.task.settings': input => {
-          if (typeof input.scriptId !== 'string' || !/^[\w-]+$/u.test(input.scriptId)) return
-          if (input.accountId === undefined || input.businessOnly !== true) return { capability: 'workspace.manage' as const, scriptId: input.scriptId }
-          if (typeof input.accountId === 'string' && /^[\w-]+$/u.test(input.accountId)) {
-            return { capability: 'accounts.edit' as const, scriptId: input.scriptId, accountId: input.accountId }
-          }
-        } },
+        // Opening and restoring the native window stay at the default level 4: both act on the host's desktop.
+        queries: { 'maa.task.settings': input => input.accountId === undefined ? 3 : 2 },
       })
     })
   } })

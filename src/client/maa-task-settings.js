@@ -50,14 +50,14 @@ export function mount(element, initialContext) {
   async function load() {
     settingsRequest?.abort()
     const request = settingsRequest = new AbortController()
-    const { scriptId, accountId, businessOnly } = context
+    const { scriptId, accountId } = context
     notice = selectedBackup = error = ''
     settings = undefined
     loading = true
     saved = draft() ?? {}
     draw()
     try {
-      const result = await context.query('maa.task.settings', { scriptId, accountId, businessOnly: businessOnly === true }, request.signal)
+      const result = await context.query('maa.task.settings', { scriptId, accountId }, request.signal)
       if (request.signal.aborted) return
       if (!isRecord(result) || !Array.isArray(result.tasks)) {
         error = '无法读取 MAA 任务设置。'
@@ -109,11 +109,11 @@ export function mount(element, initialContext) {
     const enable = task.fields.find(field => field.key === 'enable' && field.kind === 'boolean')
     const state = enable ? fieldValue(task, enable) === true ? '已启用' : '未启用' : undefined
     // Stage, sanity potions, series, remaining sanity and annihilation are account fields that plans can change per day.
-    const fight = task.key === 'Fight' ? '关卡与消耗在「理智作战」分组中设置' : undefined
+    const fight = task.key === 'Fight' ? settings.native ? '「理智作战」分组填写的项优先，留空的项沿用 MAA' : '关卡与消耗在「理智作战」分组中设置' : undefined
     const description = [state, task.note, fight].filter(Boolean).join(' · ')
     const values = Object.fromEntries(task.fields.map(field => [field.key, fieldValue(task, field)]))
     return {
-      type: 'fields', title: task.label, ...(description ? { description } : {}), disabled: draft() === null,
+      type: 'fields', title: task.label, ...(description ? { description } : {}), disabled: draft() === null || context.readonly,
       fields: taskFields(task), values, onChange: next => updateTask(task, next),
     }
   }
@@ -163,13 +163,13 @@ export function mount(element, initialContext) {
 
   function nativeBlocks() {
     if (!context.accountId) return [{ type: 'notice', text: '先保存账号，再打开 MAA 配置。' }]
-    if (!settings.canOpen) return [{ type: 'notice', text: '原生配置由托管管理员维护。' }]
+    if (!settings.canOpen) return [{ type: 'notice', text: settings.tasks.length ? '开关只应用到此账号的运行，任务的其他参数由管理员维护。' : '管理员尚未准备好此账号的 MAA 配置，暂时没有可调整的任务。' }]
     const blocks = [
       { type: 'actions', items: [
         { label: settings.configured ? '用 MAA 编辑' : '用 MAA 编辑（新建空白配置）', disabled: opening || restoring, loading: opening, onClick: () => openMaa('blank') },
         ...settings.configured ? [] : [{ label: '从安装目录配置开始', disabled: opening, onClick: () => openMaa('installed') }],
       ] },
-      { type: 'notice', text: '在后端 Windows 桌面编辑。退出 MAA 后，下次托管使用此账号的配置。' },
+      { type: 'notice', text: '在后端 Windows 桌面编辑。退出 MAA 后，下次托管使用此账号的配置。本页「理智作战」和下方开关由管理员和用户共同编辑，托管运行时优先于 MAA 中的设置，不会写回 MAA 窗口。' },
     ]
     if (settings.backups?.length) {
       blocks.push({
@@ -195,7 +195,7 @@ export function mount(element, initialContext) {
       ? [...nativeBlocks(), ...notice ? [{ type: 'notice', text: notice, tone: 'success' }] : []]
       : [{ type: 'notice', text: '改动只应用到此账号的运行。' }]
     if (settings?.legacy) blocks.push({ type: 'notice', text: '此账号沿用旧版设置。编辑并保存后将使用可视化任务设置。' })
-    if (error || (!settings?.native && draft() === null)) blocks.push({ type: 'notice', tone: 'error', text: error || '无法编辑已保存的 MAA 任务设置。' })
+    if (error || draft() === null) blocks.push({ type: 'notice', tone: 'error', text: error || '无法编辑已保存的 MAA 任务设置。' })
     else if (loading) blocks.push({ type: 'notice', text: '正在读取任务设置…' })
     for (const task of settings?.tasks ?? []) blocks.push(taskBlock(task))
     context.render({ blocks })
@@ -205,7 +205,7 @@ export function mount(element, initialContext) {
 
   return {
     update(next) {
-      const reload = next.scriptId !== context.scriptId || next.accountId !== context.accountId || next.businessOnly !== context.businessOnly
+      const reload = next.scriptId !== context.scriptId || next.accountId !== context.accountId || next.level !== context.level
       const value = next.modelValue ?? ''
       context = next
       if (reload) {

@@ -15,7 +15,7 @@ type Field = {
   options?: { label: string; value: string | number }[]
 }
 type FieldSpec = Field & { legacyValue?: Value }
-type TaskKey = 'StartUp' | 'Fight' | 'Infrast' | 'Recruit' | 'Mall' | 'Award'
+export type TaskKey = 'StartUp' | 'Fight' | 'Infrast' | 'Recruit' | 'Mall' | 'Award'
 type Settings = Partial<Record<TaskKey, Record<string, Value>>>
 type TaskSpec = { key: TaskKey; label: string; fields: FieldSpec[] }
 type TaskRow = { key: TaskKey; label: string; fields: Field[]; note?: string }
@@ -83,16 +83,14 @@ export function maaFightFields(section: string): FormField[] {
       hint: '可选择列表中的关卡，或直接输入关卡码。今天未开放时依次改用备选关卡。' },
     ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }] })),
     // No defaults: an empty value keeps what an original task file says, and MASC's own tasks use 0 and 1.
-    { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, hint: '留空不使用理智药。' },
-    { key: 'fightSeries', label: '连战次数', kind: 'select', options: seriesOptions, section, plannable: true, hint: '留空为 1 次。' },
+    { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, hint: '留空不使用理智药；图形版 MAA 留空时沿用 MAA 中的设置。' },
+    { key: 'fightSeries', label: '连战次数', kind: 'select', options: seriesOptions, section, plannable: true, hint: '留空为 1 次；图形版 MAA 留空时沿用 MAA 中的设置。' },
     { key: 'fightRemainStage', label: '剩余理智关卡', ...stageSource(), section, options: [{ label: '不使用', value: '' }],
       hint: '日常作战结束后，用剩余理智再刷一次这个关卡。' },
     { key: 'fightAnnihilation', label: '剿灭作战', kind: 'select', options: annihilationOptions, section, plannable: true,
       hint: '先于日常作战执行，本周剿灭奖励领满后 MAA 自动结束。' },
   ]
 }
-
-export const maaFightKeys = maaFightFields('').map(field => field.key)
 
 /** The Fight values of an account after plans apply; undefined keys were never configured. */
 export type MaaFightConfig = { candidates: StageCandidate[]; medicine?: number; series?: number; remainStage?: string; annihilation?: string }
@@ -241,16 +239,66 @@ export function normalizeManagedMaaSettings(settings: unknown): string {
   return JSON.stringify(readSettings(settings))
 }
 
-export function readHostedMaaSettings(settings: unknown): string {
-  const { StartUp, ...business } = readSettings(settings)
-  return JSON.stringify(business)
+/** The level that changes how the game is started; below it the StartUp task is left out. */
+export const startUpLevel = 3
+
+/** Level hooks of the task editor (docs/contracts/access.md): StartUp belongs to who maintains the environment. */
+export function readMaaSettingsFor(settings: unknown, level: number): string {
+  const { StartUp, ...rest } = readSettings(settings)
+  return JSON.stringify(level >= startUpLevel && StartUp ? { StartUp, ...rest } : rest)
 }
 
-export function mergeHostedMaaSettings(settings: unknown, previous: unknown): string {
-  const business = readSettings(settings)
-  if (business.StartUp) throw new Error('开始唤醒设置由管理员维护')
+export function mergeMaaSettingsFor(settings: unknown, previous: unknown, level: number): string | undefined {
+  // Nothing submitted and nothing stored: the account keeps following its original task file.
+  if (settings === undefined && previous === undefined) return undefined
+  const submitted = readSettings(settings)
+  if (level >= startUpLevel) return JSON.stringify(submitted)
+  if (submitted.StartUp) throw new Error('没有权限修改开始唤醒设置')
   const { StartUp } = readSettings(previous)
-  return JSON.stringify({ ...(StartUp ? { StartUp } : {}), ...business })
+  return JSON.stringify({ ...StartUp ? { StartUp } : {}, ...submitted })
+}
+
+/** The client type MAA's own configuration names, in the spelling the task settings use. */
+export function knownClientType(value: unknown): string | undefined {
+  if (value === 0) return 'Official'
+  if (typeof value !== 'string') return undefined
+  return client.options!.find(option => String(option.value).toLowerCase() === value.toLowerCase())?.value as string | undefined
+}
+
+/** `settings` naming the game server MAA itself uses, which decides open days and the stage list. */
+export function withClientType(settings: unknown, clientType: string | undefined): string | undefined {
+  if (!clientType) return settings === undefined ? undefined : normalizeManagedMaaSettings(settings)
+  const stored = readSettings(settings)
+  return JSON.stringify({ ...stored, StartUp: { ...stored.StartUp, client_type: clientType } })
+}
+
+/** Tasks switched on or off for native mode, where every other parameter comes from MAA. */
+export function taskSwitches(settings: unknown): Partial<Record<TaskKey, boolean>> {
+  return Object.fromEntries(Object.entries(readSettings(settings))
+    .flatMap(([key, params]) => key !== 'StartUp' && typeof params.enable === 'boolean' ? [[key, params.enable]] : []))
+}
+
+/** What the settings left empty in the 理智作战 group fall back to: the daily Fight task saved in MAA. */
+function nativeFightNote(tasks: readonly Input[]): string | undefined {
+  const plan = (task: Input) => Array.isArray(task.StagePlan) ? task.StagePlan.filter((stage): stage is string => typeof stage === 'string') : []
+  const daily = tasks.find(task => task.IsEnable !== false && !(plan(task).length && plan(task).every(stage => stage.endsWith('Annihilation'))))
+  if (!daily) return
+  const stages = plan(daily).map(stage => stage || '当前或上次关卡')
+  const series = seriesOptions.find(option => option.value === daily.Series)?.label
+  return `MAA 中的设置：${[`关卡 ${stages.join('、') || '当前或上次关卡'}`,
+    `理智药 ${daily.UseMedicine === true && typeof daily.MedicineCount === 'number' ? daily.MedicineCount : '不使用'}`,
+    ...series ? [`连战 ${series}`] : []].join('，')}`
+}
+
+/** Task rows of native mode: one switch for each kind of task in MAA's queue, showing what MAA has saved. */
+export function describeNativeTasks(queue: readonly unknown[]): TaskRow[] {
+  const tasks = queue.map(object)
+  return taskSpecs.flatMap(({ key, label }) => {
+    const own = tasks.filter(task => task?.TaskType === key)
+    if (key === 'StartUp' || !own.length) return []
+    const note = key === 'Fight' ? nativeFightNote(own as Input[]) : undefined
+    return [{ key, label, fields: [withValue(enable, own.some(task => task!.IsEnable !== false))], ...note ? { note } : {} }]
+  })
 }
 
 function legacyNumber(value: unknown): unknown {

@@ -19,13 +19,13 @@ import type { OptionContext, OptionSourceSpec } from '@auto-mas/plugin-sdk/serve
 import type { FieldOption, OptionResult } from '@auto-mas/plugin-sdk/server/fields'
 import { applyMaaOverrides } from './maa-task-settings.ts'
 import {
-  compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaFightKeys, maaGameClock, maaPlanFromLegacy, maaTaskTags,
-  migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, type MaaFight,
+  compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaGameClock, maaPlanFromLegacy, maaTaskTags,
+  migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, taskSwitches, withClientType, type MaaFight,
 } from './maa-managed-tasks.ts'
 import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
 import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
 
-import { isNativeInstallation, maaCliKind, maaGuiKind, maaGuiProgram, nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
+import { isNativeInstallation, maaCliKind, maaGuiKind, maaGuiProgram, nativeAccountConfig, nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
 import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
 
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
@@ -118,10 +118,11 @@ function maaProfileDirectory(files: PluginFiles) {
 const stageFeed = 'https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json'
 
 /** The catalog region of a stage query: `server` (runs), else the client type of the edited or saved account. */
-function stageServer(context: Pick<OptionContext, 'values' | 'account'>) {
-  const { values } = context
+async function stageServer({ values, account, script, installation }: OptionContext, profileRoot: NativeProfileRoot) {
+  const native = !values.server && account && script && isNativeInstallation(installation)
+    ? (await nativeAccountConfig(profileRoot, script.id, account.id))?.client : undefined
   const server = typeof values.server === 'string' && values.server ? values.server
-    : maaClientType({ ...record(context.account?.accountConfig), ...values.taskSettings !== undefined ? { taskSettings: values.taskSettings } : {} })
+    : native ?? maaClientType({ ...record(account?.accountConfig), ...values.taskSettings !== undefined ? { taskSettings: values.taskSettings } : {} })
   return server === 'Bilibili' ? 'Official' : server
 }
 
@@ -131,10 +132,10 @@ function activityTime(value: unknown, offset: number) {
 }
 
 /** Side-story stages of `server` from the MAA cloud catalog; those not open right now are listed as disabled. */
-async function activityStages(context: OptionContext) {
+async function activityStages(context: OptionContext, server: string) {
   const catalog = record(await context.fetch.json(stageFeed, { ttlMs: 30 * 60_000 })) ?? {}
   if (!record(record(catalog.Official)?.sideStoryStage)) throw new Error('活动关卡目录无效')
-  const region = record(catalog[stageServer(context)])
+  const region = record(catalog[server])
   const entries = record(region?.sideStoryStage)
   if (!entries) {
     context.stale('MAA 云端没有该服务器的活动关卡，仅列出常驻关卡')
@@ -173,20 +174,18 @@ export function activityAvailability(result: OptionResult | undefined): Readonly
   return new Map(activities.map(option => [String(option.value), option.disabled !== true]))
 }
 
-const stageSource: OptionSourceSpec = {
-  // Stage codes are the same for everyone; the list only depends on the server.
-  access: {},
-  cache: { key: context => stageServer(context) },
+const stageSource = (profileRoot: NativeProfileRoot): OptionSourceSpec => ({
+  cache: { key: context => stageServer(context, profileRoot) },
   cloud: ['api.maa.plus'],
   fallback: regularStageOptions,
   async resolve(context) {
-    const activities = await activityStages(context).catch(error => {
+    const activities = await activityStages(context, await stageServer(context, profileRoot)).catch(error => {
       context.stale(`${error instanceof Error ? error.message : String(error)}，仅列出常驻关卡`)
       return []
     })
     return [...activities, ...regularStageOptions.filter(stage => !activities.some(activity => activity.value === stage.value))]
   },
-}
+})
 
 async function findConfig(directory: string, name: string, label: string, required = true) {
   const files = await Promise.all(fileExtensions.map(async ext => {
@@ -390,11 +389,13 @@ async function validateMaaRun(files: PluginFiles, profileRoot: NativeProfileRoot
 
 async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages: StageCatalog | undefined, script: Script, options: RunOptions) {
   if (isNativeInstallation(script.installation)) {
-    const fight = readMaaFight(record(script.accountConfig) ?? {})
-    if (fight.candidates.length || fight.remainStage || fight.medicine || (fight.annihilation ?? 'Close') !== 'Close' || fight.series !== undefined) {
-      options.log('原生模式下「理智作战」分组的设置不生效，由 MAA 自身的设置决定')
-    }
-    return runNative(profileRoot, script, options)
+    const saved = record(script.accountConfig) ?? {}
+    const native = script.accountId ? await nativeAccountConfig(profileRoot, script.id, script.accountId) : undefined
+    const account: Input = { ...saved, taskSettings: withClientType(saved.taskSettings, native?.client) }
+    // The host counted the day by the server known when the account was saved.
+    const day = maaClientType(account) === maaClientType(saved) ? script.day : undefined
+    const fight = await todayFight({ ...script, accountConfig: account, day }, stages, options.log)
+    return runNative(profileRoot, script, options, { fight, switches: taskSwitches(account.taskSettings) })
   }
   const fight = await todayFight(script, stages, options.log)
   const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target), fight, options.log)
@@ -482,31 +483,29 @@ const spec: Omit<AdapterSpec, 'run'> = {
     reason: '常驻关卡没有可读的本地数据文件',
     scope: ['maa.stages'],
   }],
-  hostedScriptFields: ['configRoot', 'dataRoot', 'profile'],
-  hostedAccountFields: ['taskSettings', ...maaFightKeys],
   gameClock: ({ account }) => maaGameClock(account),
   plans: {
     fromLegacy: (legacy, scope) => scope === 'plan' && legacy.type === 'MaaPlanConfig' ? maaPlanFromLegacy(legacy.config) : undefined,
   },
   scriptFields: [
-    { key: 'configRoot', label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, section: cliSection },
-    { key: 'dataRoot', label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, section: cliSection,
+    { key: 'configRoot', label: 'maa-cli 配置目录（可选）', kind: 'hostpath', directory: true, level: 4, section: cliSection },
+    { key: 'dataRoot', label: 'MaaCore 数据目录（可选）', kind: 'hostpath', directory: true, level: 4, section: cliSection,
       hint: '选择包含 lib 和 resource 的目录。自定义目录中的 MaaCore 不随脚本程序更新。' },
-    { key: 'profile', label: '设备配置名（可选）', section: cliSection,
+    { key: 'profile', label: '设备配置名（可选）', level: 3, section: cliSection,
       pattern: '(?!-)[^/\\\\:*?"<>|]*[^/\\\\:*?"<>|.]', patternHint: '不能以 - 开头或以 . 结尾，不能含 / \\ : * ? " < > |' },
   ],
   scriptSections: [
     { title: cliSection, description: '仅在脚本程序为 maa-cli 时生效：配置、数据目录和设备配置，留空使用默认位置。图形版 MAA 保存托管后，在账号编辑页点击「用 MAA 编辑」。', collapsed: true },
   ],
   accountFields: [
-    { key: 'loginAccount', label: '登录账号', section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
-    { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), section: '运行设备' },
+    { key: 'loginAccount', label: '登录账号', level: 2, section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
+    { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), level: 3, section: '运行设备' },
     { key: 'taskSettings', label: 'MAA 任务配置', kind: 'textarea', editor: 'maa-task-settings', maxLength: 16 * 1024, section: taskSection },
     ...maaFightFields(fightSection),
   ],
   accountSections: [
-    { title: taskSection, description: '这个账号要执行的 MAA 任务及其参数。' },
-    { title: fightSection, description: '理智作战的关卡与消耗，可在计划表中按天安排。在「MAA 任务」中启用理智作战后生效；原生模式（MAA.exe）下不生效，由 MAA 自身的设置决定。' },
+    { title: taskSection, level: 2, description: '这个账号要执行的 MAA 任务及其参数。' },
+    { title: fightSection, level: 2, description: '理智作战的关卡与消耗，可在计划表中按天安排。在「MAA 任务」中启用理智作战后生效。使用图形版 MAA 时，留空的项沿用 MAA 中的设置。' },
   ],
   prepare: async (input, previous, context) => {
     const program = context?.installation
@@ -530,15 +529,22 @@ export function createMaa(files: PluginFiles, profileRoot: NativeProfileRoot, st
   return { ...spec,
     optionSources: {
       'maa.profiles': profileSource(maaProfileDirectory(files), fileExtensions),
-      'maa.stages': stageSource,
+      'maa.stages': stageSource(profileRoot),
     },
     accountTags: (config, account) => maaAccountTags(files, config, account),
     validateRun: (script, signal) => validateMaaRun(files, profileRoot, script, signal),
     run: (script, options) => runMaa(files, profileRoot, stages, script, options),
-    async prepareAccount(script, input, previous = {}) {
-      if (isNativeInstallation(script.installation)) return { ...previous }
+    async prepareAccount(script, input, previous = {}, accountId) {
       const { task, taskOverrides, taskBase, taskSettings } = previous
       const settings = input.taskSettings ?? taskSettings
+      if (isNativeInstallation(script.installation)) {
+        readMaaFight(input)
+        const native = accountId ? await nativeAccountConfig(profileRoot, script.id, accountId) : undefined
+        const kept = Object.fromEntries(Object.entries({ task, taskOverrides, taskBase }).filter(([, value]) => value !== undefined))
+        // Without a server from MAA an account that never had task settings keeps following its original task file under maa-cli.
+        const next = taskBase === undefined && settings === undefined && legacyTaskName(record(script.adapterConfig) ?? {}, previous) ? undefined : withClientType(settings, native?.client)
+        return { ...input, ...kept, ...next === undefined ? {} : { taskSettings: next } }
+      }
       if (settings === undefined) return { ...input, ...(task !== undefined ? { task } : {}), ...(taskOverrides !== undefined ? { taskOverrides } : {}) }
       const normalized = normalizeManagedMaaSettings(settings)
       const base = taskSettings === undefined ? await legacyTaskForEditor(files, script, previous) : record(taskBase)
