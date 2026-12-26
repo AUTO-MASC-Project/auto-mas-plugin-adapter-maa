@@ -76,7 +76,7 @@ const taskSpecs: TaskSpec[] = [
 ]
 
 // taskSettings carries the client type the stage list is read for.
-const stageSource = (): Partial<FormField> => ({ kind: 'select', source: 'maa.stages', sourceBy: 'scriptId', sourceInputs: ['taskSettings'], allowCustom: true, plannable: true })
+const stageSource = () => ({ kind: 'select' as const, source: 'maa.stages', sourceBy: 'scriptId', sourceInputs: ['taskSettings'], allowCustom: true, plannable: true })
 const stageKeys = [['fightStage', '关卡'], ['fightStage1', '备选关卡 1'], ['fightStage2', '备选关卡 2'], ['fightStage3', '备选关卡 3']] as const
 const seriesOptions = [{ label: 'AUTO', value: 0 }, ...[1, 2, 3, 4, 5, 6].map(value => ({ label: String(value), value })), { label: '不切换', value: -1 }]
 

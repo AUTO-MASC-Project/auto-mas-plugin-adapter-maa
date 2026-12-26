@@ -20,8 +20,9 @@ const notices: Record<'file' | 'unreadable' | 'none', FormBlock> = {
 
 /** A template value that is not known shows nothing, so choosing the default is still a choice. */
 function rowField({ key, label, kind, min, max, options, unknown }: TaskRow['fields'][number]): Field {
-  return { key, label, kind, ...min !== undefined ? { min } : {}, ...max !== undefined ? { max } : {}, ...options ? { options } : {},
-    ...unknown ? { inherit: '沿用模板' } : {} }
+  const common = { key, label, ...unknown ? { inherit: '沿用模板' } : {} }
+  if (kind === 'number') return { ...common, kind, min, max }
+  return kind === 'select' ? { ...common, kind, options } : { ...common, kind }
 }
 
 /** One block per task. Its key is the task's key, so the value of the form is `taskSettings` as runs read it. */
