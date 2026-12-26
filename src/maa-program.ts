@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { chmod, copyFile, readdir, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { fileVersion, type GithubResource, type InstallationProvider } from '@auto-mas/plugin-sdk/server/environment'
+import { fileVersion, releaseUpdater, type GithubResource, type InstallationProvider } from '@auto-mas/plugin-sdk/server/environment'
 import { compareMirrorVersions, hostMirrorPlatform } from '@auto-mas/plugin-sdk/server/mirrorchyan'
 import { runProcess } from '@auto-mas/plugin-sdk/server/execution'
 import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
@@ -11,9 +11,8 @@ import { maaGuiProgram, nativeProgram } from './native-maa.ts'
 import { assertWindowsProgramIdle } from './shared/game-plugins/native.ts'
 
 /**
- * MAA 的两类脚本程序。图形版 MAA.exe 自带更新，默认不由宿主更新；用户可改为由宿主从 Mirror酱或 GitHub 更新，
- * 此时应关闭 MAA 自己的自动更新，避免两边同时写入。maa-cli 由宿主从 GitHub 更新可执行文件，
- * 并在每次更新检查后运行 `maa update` 更新 MaaCore 和资源。
+ * MAA 的两类脚本程序。图形版在运行前从 Mirror酱或 GitHub 更新，应关闭 MAA 自己的自动更新，避免两边同时写入；
+ * 用户也可以选「不更新」，完全交给 MAA。maa-cli 从 GitHub 更新可执行文件，并在每次更新检查后运行 `maa update` 更新 MaaCore 和资源。
  */
 const exec = promisify(execFile)
 
@@ -27,23 +26,24 @@ async function guiVersion(path: string) {
 
 export const maaGuiProvider: InstallationProvider = {
   label: 'MAA（图形版）', pathKind: 'directory',
-  pathHint: '选择包含 MAA.exe 的安装目录。默认由 MAA 自行更新；改由宿主更新时请关闭 MAA 设置中的自动更新。',
+  pathHint: '选择包含 MAA.exe 的安装目录。运行前会先检查更新，请关闭 MAA 设置中的自动更新；要由 MAA 自行更新，把更新源设为「不更新」。',
   async inspect(path) {
     await nativeProgram(maaGuiProgram({ path }))
     return { name: 'MAA', version: await guiVersion(path) }
   },
-  defaultSource: 'none',
-  mirrorchyan: () => ({ rid: 'MAA', platform: hostMirrorPlatform() }),
-  github: () => guiRelease,
-  compareVersions: compareMirrorVersions,
   catalog: [{ id: 'maa', label: 'MAA（图形版）', description: '明日方舟小助手 Windows 图形版',
     mirrorchyan: { rid: 'MAA', platform: hostMirrorPlatform() }, github: guiRelease }],
-  // MAA 的用户配置、日志与缓存。
-  preserve: ['config', 'debug', 'cache'],
-  async install(installation, artifact, context) {
-    await assertWindowsProgramIdle(maaGuiProgram(installation), context.signal)
-    await context.installArchive(artifact.file, artifact.type)
-  },
+  updater: releaseUpdater({
+    mirrorchyan: () => ({ rid: 'MAA', platform: hostMirrorPlatform() }),
+    github: () => guiRelease,
+    compareVersions: compareMirrorVersions,
+    // MAA 的用户配置、日志与缓存。
+    preserve: ['config', 'debug', 'cache'],
+    async install(installation, artifact, context) {
+      await assertWindowsProgramIdle(maaGuiProgram(installation), context.signal)
+      await context.installArchive(artifact.file, artifact.type)
+    },
+  }),
 }
 
 /** Rust target triple of maa-cli release assets for this host. */
@@ -87,44 +87,46 @@ export function maaCliProvider(files: PluginFiles): InstallationProvider {
       })
       return { name: 'maa-cli', version }
     },
-    github() {
-      const target = cliTarget()
-      return target ? { repository: 'MaaAssistantArknights/maa-cli', asset: name => name.includes(target) && /\.(?:zip|tar\.gz|tgz)$/iu.test(name) } : undefined
-    },
-    async install(installation, artifact, context) {
-      const content = await context.extract(artifact.file)
-      const name = basename(installation.path).toLowerCase()
-      const candidate = await findExecutable(content, name) ?? await findExecutable(content, process.platform === 'win32' ? 'maa.exe' : 'maa')
-      if (!candidate) throw new Error('更新包中没有 maa-cli 可执行文件')
-      // Only the program file is replaced; the folder may be shared, for example a PATH directory.
-      const target = installation.path
-      const backup = `${target}.masc-old`
-      await rm(backup, { force: true })
-      await rename(target, backup)
-      try {
-        await copyFile(candidate, target)
-        const mode = (await stat(candidate)).mode & 0o777
-        if (process.platform !== 'win32') await chmod(target, mode | 0o111)
-        await cliVersion(target, context.signal)
-      } catch (error) {
-        await rm(target, { force: true })
-        await rename(backup, target)
-        throw error
-      }
-      await rm(backup, { force: true }).catch(() => {})
-      context.log(`已替换 ${basename(target)}`)
-    },
-    async afterUpdate(installation, context) {
-      context.log('正在更新 MaaCore 和资源')
-      const command = await commandPath(installation.path)
-      const work = await files.work()
-      try {
-        const directories = await cliDirectories(files)
-        const env = { ...directories, TMP: work, TEMP: work, TMPDIR: work }
-        await runProcess({ id: installation.id, name: installation.name, adapter: 'maa', command, cwd: dirname(command), env, args: ['update', '--batch'] },
-          { signal: context.signal, log: line => context.log(`[maa update] ${line}`) })
-      } finally { await rm(work, { recursive: true, force: true }) }
-      context.log('MaaCore 和资源更新检查完成')
-    },
+    updater: releaseUpdater({
+      github() {
+        const target = cliTarget()
+        return target ? { repository: 'MaaAssistantArknights/maa-cli', asset: name => name.includes(target) && /\.(?:zip|tar\.gz|tgz)$/iu.test(name) } : undefined
+      },
+      async install(installation, artifact, context) {
+        const content = await context.extract(artifact.file)
+        const name = basename(installation.path).toLowerCase()
+        const candidate = await findExecutable(content, name) ?? await findExecutable(content, process.platform === 'win32' ? 'maa.exe' : 'maa')
+        if (!candidate) throw new Error('更新包中没有 maa-cli 可执行文件')
+        // Only the program file is replaced; the folder may be shared, for example a PATH directory.
+        const target = installation.path
+        const backup = `${target}.masc-old`
+        await rm(backup, { force: true })
+        await rename(target, backup)
+        try {
+          await copyFile(candidate, target)
+          const mode = (await stat(candidate)).mode & 0o777
+          if (process.platform !== 'win32') await chmod(target, mode | 0o111)
+          await cliVersion(target, context.signal)
+        } catch (error) {
+          await rm(target, { force: true })
+          await rename(backup, target)
+          throw error
+        }
+        await rm(backup, { force: true }).catch(() => {})
+        context.log(`已替换 ${basename(target)}`)
+      },
+      async afterUpdate(installation, context) {
+        context.log('正在更新 MaaCore 和资源')
+        const command = await commandPath(installation.path)
+        const work = await files.work()
+        try {
+          const directories = await cliDirectories(files)
+          const env = { ...directories, TMP: work, TEMP: work, TMPDIR: work }
+          await runProcess({ id: installation.id, name: installation.name, adapter: 'maa', command, cwd: dirname(command), env, args: ['update', '--batch'] },
+            { signal: context.signal, log: line => context.log(`[maa update] ${line}`) })
+        } finally { await rm(work, { recursive: true, force: true }) }
+        context.log('MaaCore 和资源更新检查完成')
+      },
+    }),
   }
 }
