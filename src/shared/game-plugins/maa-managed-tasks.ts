@@ -84,7 +84,7 @@ const seriesOptions = [{ label: 'AUTO', value: 0 }, ...[1, 2, 3, 4, 5, 6].map(va
 export function maaFightFields(section: string): FormField[] {
   return [
     { key: 'fightStage', label: '关卡', ...stageSource(), section, options: [{ label: '当前或上次关卡（图形版或任务文件模式沿用 MAA）', value: '' }],
-      hint: '可选择列表中的关卡，或直接输入关卡码。今天未开放时依次改用备选关卡。' },
+      hint: '可选择列表中的关卡，或直接输入关卡码。今天未开放或活动已结束时依次改用备选关卡。' },
     ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }] })),
     // Override fields: empty keeps the MAA configuration or task file the run uses as its template; MASC's own tasks use 0 and 1.
     { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, inherit: '沿用 MAA',

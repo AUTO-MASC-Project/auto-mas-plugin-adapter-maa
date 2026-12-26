@@ -25,6 +25,15 @@ export function weekdayName(weekday: number) {
   return `周${weekdayNames[weekday]}`
 }
 
+// Activity codes start with letters only (DH-9). Main story codes have digits before the dash, and the resource stages stay.
+const activityPrefix = (stage: string) => /^(?!(?:LS|CE|AP|CA|SK|PR)-)[A-Z]{2,}-/u.exec(stage)?.[0]
+
+/** Whether a stage looks like one of an activity the catalog no longer lists. It lists only some stages of each activity. */
+function delisted(stage: string, activities?: ReadonlyMap<string, boolean>) {
+  const prefix = activityPrefix(stage)
+  return !!prefix && !!activities && ![...activities.keys()].some(code => code.startsWith(prefix))
+}
+
 /** Whether `stage` can be fought on `weekday`; `activities` maps activity stage codes to whether they are open now. */
 export function stageOpen(stage: string, weekday: number, activities?: ReadonlyMap<string, boolean>): { open: boolean; reason?: string } {
   const regular = regularStages.find(item => item.value === stage)
@@ -42,14 +51,21 @@ export type StageCandidate = { label: string; stage: string }
 /** `stage` is undefined without candidates (MAA fights the current or last stage) and null when every candidate is closed. */
 export type StageChoice = { stage: string | null | undefined; chosen?: StageCandidate; skipped: string[] }
 
-/** The first candidate open on `weekday`, as MAA's StagePlan of the original AUTO-MAS did. */
+/**
+ * The first candidate open on `weekday`, as MAA's StagePlan of the original AUTO-MAS did. A code whose activity is no longer
+ * listed gives way to a later open candidate, and is left to MAA when there is none.
+ */
 export function chooseStage(candidates: readonly StageCandidate[], weekday: number, activities?: ReadonlyMap<string, boolean>): StageChoice {
   const skipped: string[] = []
+  let doubtful: StageChoice | undefined
   for (const candidate of candidates) {
     const { open, reason } = stageOpen(candidate.stage, weekday, activities)
-    if (open) return { stage: candidate.stage, chosen: candidate, skipped }
-    skipped.push(`${candidate.label}「${candidate.stage}」${reason}`)
+    const gone = open && delisted(candidate.stage, activities)
+    if (open && !gone) return { stage: candidate.stage, chosen: candidate, skipped }
+    if (gone) doubtful ??= { stage: candidate.stage, chosen: candidate, skipped: [...skipped] }
+    skipped.push(`${candidate.label}「${candidate.stage}」${gone ? '已不在活动关卡列表中' : reason}`)
   }
+  if (doubtful) return doubtful
   return { stage: candidates.length ? null : undefined, skipped }
 }
 
