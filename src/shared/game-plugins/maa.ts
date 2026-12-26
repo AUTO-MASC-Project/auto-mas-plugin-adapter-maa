@@ -20,6 +20,7 @@ import type { FieldOption, OptionResult } from '@auto-mas/plugin-sdk/server/fiel
 import {
   compileManagedMaaTasks, describeManagedMaaTasks, maaClientType, maaFightFields, maaGameClock, maaPlanFromLegacy, maaTaskOverrides, maaTaskTags,
   maaTemplateClient, migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, type MaaFight,
+  type TaskRow,
 } from './maa-managed-tasks.ts'
 import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
 import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
@@ -304,15 +305,14 @@ async function legacyTaskForEditor(files: PluginFiles, script: Script, account: 
 }
 
 /**
- * The task editor's rows. An account with a task file shows the file read now (the template, `template: 'file'`); the
- * editor draws the saved overrides over it. `template: 'unreadable'` means the file exists by name but cannot be read here.
+ * The rows of the task form. An account with a task file shows the file read now (the template, `template: 'file'`); the
+ * form draws the saved overrides over it. `template: 'unreadable'` means the file exists by name but cannot be read here.
  */
-export async function maaTaskSettings(files: PluginFiles, script: Script, selected?: Account) {
+export async function maaTaskSettings(files: PluginFiles, script: Script, selected?: Account): Promise<{ tasks: TaskRow[]; template?: 'file' | 'unreadable' }> {
   const account = record(selected?.accountConfig) ?? {}
-  const settings = account.taskSettings
   const named = legacyTaskName(record(script.adapterConfig) ?? {}, account)
   const base = named ? await legacyTaskForEditor(files, script, account) : undefined
-  return { ...describeManagedMaaTasks(settings, base), ...named ? { template: base ? 'file' : 'unreadable' } : {} }
+  return { tasks: describeManagedMaaTasks(base), ...named ? { template: base ? 'file' : 'unreadable' } : {} }
 }
 
 /** Reads the MAA stage catalog of a server: the `maa.stages` option source. */
@@ -475,11 +475,6 @@ const spec: Omit<AdapterSpec, 'run'> = {
   targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }] },
   notices: [{ key: 'six-star', title: '公招出六星', level: 'success', description: '自动公招出现六星干员时提醒' }],
   exceptions: [{
-    kind: 'ui.editor',
-    summary: 'MAA 任务配置由插件自带的编辑器编辑',
-    reason: '按任务分组的覆盖项（显示 MAA 配置或任务文件这一模板中的值，可逐任务清除覆盖），以及原生模式下在后端打开 MAA 和按时间恢复模板备份，无法用声明式字段表达',
-    scope: ['taskSettings'],
-  }, {
     kind: 'option.cloud',
     summary: '关卡列表中的活动关卡从 MAA 云端读取',
     reason: '活动关卡只发布在 MAA 云端',
@@ -507,7 +502,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   accountFields: [
     { key: 'loginAccount', label: '登录账号', level: 2, section: '登录凭证', hint: '已登录账号的唯一识别值或尾号，运行时自动切换。' },
     { ...profileOption('profile', '设备配置名覆盖（可选）', 'maa.profiles', 'scriptId'), level: 3, section: '运行设备' },
-    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'textarea', editor: 'maa-task-settings', maxLength: 16 * 1024, section: taskSection },
+    { key: 'taskSettings', label: 'MAA 任务配置', kind: 'form', form: 'maa.task.settings', maxLength: 16 * 1024, section: taskSection },
     ...maaFightFields(fightSection),
   ],
   accountSections: [

@@ -215,7 +215,7 @@ function valid(field: Field, value: unknown): value is Value {
 }
 
 function readSettings(raw: unknown): Settings {
-  if (raw === undefined) return {}
+  if (raw === undefined || raw === '') return {}
   const formatError = 'MAA 任务配置格式无效'
   if (typeof raw !== 'string' || raw.length > 16 * 1024) throw new Error(formatError)
   let parsed: unknown
@@ -246,7 +246,7 @@ export function normalizeManagedMaaSettings(settings: unknown): string {
 /** The level that changes how the game is started; below it the StartUp task is left out. */
 export const startUpLevel = 3
 
-/** Level hooks of the task editor (docs/contracts/access.md): StartUp belongs to who maintains the environment. */
+/** Level hooks of the task form (docs/contracts/access.md): StartUp belongs to who maintains the environment. */
 export function readMaaSettingsFor(settings: unknown, level: number): string {
   const { StartUp, ...rest } = readSettings(settings)
   return JSON.stringify(level >= startUpLevel && StartUp ? { StartUp, ...rest } : rest)
@@ -254,7 +254,7 @@ export function readMaaSettingsFor(settings: unknown, level: number): string {
 
 export function mergeMaaSettingsFor(settings: unknown, previous: unknown, level: number): string | undefined {
   // Nothing submitted and nothing stored: the account keeps following its original task file.
-  if (settings === undefined && previous === undefined) return undefined
+  if ((settings === undefined || settings === '') && previous === undefined) return undefined
   const submitted = readSettings(settings)
   if (level >= startUpLevel) return JSON.stringify(submitted)
   if (submitted.StartUp) throw new Error('没有权限修改开始唤醒设置')
@@ -284,7 +284,7 @@ export function maaSeriesLabel(value: unknown) {
 
 /**
  * A task row showing a template's values. Keys of `values` left undefined, and values the field cannot show, fall back to
- * the field's default and are marked `unknown`, so the editor keeps an explicit choice of the default as an override;
+ * the field's default and are marked `unknown`, so the form keeps an explicit choice of the default as an override;
  * values it cannot show are also named in the note.
  */
 export function templateTaskRow(key: TaskKey, values: Record<string, unknown>, notes: readonly string[] = []): TaskRow {
@@ -467,16 +467,13 @@ function templateRows(base: Input): TaskRow[] {
   })
 }
 
-export function describeManagedMaaTasks(settings?: unknown, base?: Input): { tasks: TaskRow[] } {
-  const stored = readSettings(settings)
-  const describedField = (key: TaskKey, field: FieldSpec) => withValue(field, stored[key]?.[field.key] ?? field.value)
-  // The editor shows a template's own values; saved overrides are drawn over them by the editor.
-  if (base) return { tasks: templateRows(base) }
-  return { tasks: taskSpecs.map(spec => ({
+/** The rows of the task form: the template's own values, or the defaults of the tasks MASC generates. Saved overrides are drawn over them. */
+export function describeManagedMaaTasks(base?: Input): TaskRow[] {
+  if (base) return templateRows(base)
+  return taskSpecs.map(spec => ({
     key: spec.key, label: spec.label,
-    fields: spec.fields.filter(field => spec.key !== 'StartUp' || field !== enable)
-      .map(field => describedField(spec.key, field)),
-  })) }
+    fields: spec.fields.filter(field => spec.key !== 'StartUp' || field !== enable).map(field => withValue(field, field.value)),
+  }))
 }
 
 function newTask(spec: TaskSpec, patch: Settings[TaskKey], clientType?: Value, fight: MaaFight = {}) {

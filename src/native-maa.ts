@@ -44,9 +44,9 @@ export async function nativeProgram(value: unknown) {
   return path
 }
 
-export async function nativeAccountStatus(profileRoot: NativeProfileRoot, script: Script, accountId: string, canOpen: boolean) {
+export async function nativeAccountStatus(profileRoot: NativeProfileRoot, script: Script, accountId: string) {
   const root = await profileRoot(script.id, accountId)
-  return { configured: await exists(join(root, 'editor')), ...(canOpen ? { backups: await listConfigBackups(root) } : {}) }
+  return { configured: await exists(join(root, 'editor')), backups: await listConfigBackups(root) }
 }
 
 /** The account's saved MAA configuration. During a run the editor directory holds the run's copy instead. */
