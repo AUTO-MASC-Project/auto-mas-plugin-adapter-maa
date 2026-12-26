@@ -8,7 +8,7 @@ import { runProcess } from '@auto-mas/plugin-sdk/server/execution'
 import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
 import { cliDirectories, commandPath } from './shared/game-plugins/maa.ts'
 import { maaGuiProgram, nativeProgram } from './native-maa.ts'
-import { assertWindowsProgramIdle } from './shared/game-plugins/native.ts'
+import { assertWindowsProgramIdle } from '@auto-mas/plugin-sdk/server/native-program'
 
 /**
  * MAA 的两类脚本程序。图形版在运行前从 Mirror酱或 GitHub 更新，应关闭 MAA 自己的自动更新，避免两边同时写入；

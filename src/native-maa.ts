@@ -11,7 +11,7 @@ import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-life
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { nativeTaskQueue, type NativeOverrides, type NativeStartUp } from './native-fight.ts'
 import { knownClientType, managedMaaTaskField } from './shared/game-plugins/maa-managed-tasks.ts'
-import { assertWindowsProgramIdle, runObservedProcess } from './shared/game-plugins/native.ts'
+import { assertWindowsProgramIdle, runObservedProcess } from '@auto-mas/plugin-sdk/server/native-program'
 
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
 export function targetSerial(target: RunTarget | undefined) {

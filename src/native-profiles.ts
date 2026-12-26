@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { copyNativeProfile, exists, inside } from './native-copy.ts'
 import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
-import { assertWindowsProgramIdle } from './shared/game-plugins/native.ts'
+import { assertWindowsProgramIdle } from '@auto-mas/plugin-sdk/server/native-program'
 
 export type NativeProfileRoot = (scriptId: string, accountId?: string) => Promise<string>
 
