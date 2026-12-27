@@ -11,7 +11,7 @@ import type { RunOptions, RunTarget } from '@auto-mas/plugin-sdk/server/run-life
 import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { nativeTaskQueue, type NativeOverrides, type NativeStartUp } from './native-fight.ts'
 import { knownClientType, managedMaaTaskField } from './shared/game-plugins/maa-managed-tasks.ts'
-import { assertWindowsProgramIdle, runObservedProcess } from '@auto-mas/plugin-sdk/server/native-program'
+import { assertWindowsProgramIdle, closeRunningPrograms, runObservedProcess } from '@auto-mas/plugin-sdk/server/native-program'
 
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
 export function targetSerial(target: RunTarget | undefined) {
@@ -265,7 +265,7 @@ export async function validateNative(profileRoot: NativeProfileRoot, script: Scr
 
 export async function runNative(profileRoot: NativeProfileRoot, script: Script, options: RunOptions, overrides?: NativeOverrides) {
   const { command, root, editor } = await validateNative(profileRoot, script)
-  await assertWindowsProgramIdle(join(editor, 'MAA.exe'), options.signal)
+  await closeRunningPrograms([join(editor, 'MAA.exe')], { signal: options.signal, log: options.log, executionTarget: script.executionTarget })
   await restoreEditorConfig(root, editor)
   await refreshEditor(command, root, editor)
   const config = join(editor, 'config')

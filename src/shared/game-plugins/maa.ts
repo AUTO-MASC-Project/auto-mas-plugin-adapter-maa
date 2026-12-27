@@ -472,7 +472,7 @@ const spec: Omit<AdapterSpec, 'run'> = {
   fromLegacy: maaFromLegacy,
   description: '使用 maa-cli 或 Windows 原生 MAA 执行账号任务。',
   installation: { kinds: [maaCliKind, maaGuiKind], required: true },
-  targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }] },
+  targets: { supports: [{ kind: 'emulator' }, { kind: 'other', note: '由 MAA 按自身设备配置连接' }], games: ['arknights'] },
   notices: [{ key: 'six-star', title: '公招出六星', level: 'success', description: '自动公招出现六星干员时提醒' }],
   exceptions: [{
     kind: 'option.cloud',
