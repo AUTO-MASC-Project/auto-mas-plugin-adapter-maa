@@ -25,17 +25,30 @@ export const regularStageOptions: FieldOption[] = regularStages.map(({ value, na
 const latestStages = ['活动倒一', '活动倒二', '活动倒三']
 
 export const latestStageOptions = latestStages.map((value, index) => ({
-  value, label: value, description: `当前活动排在第 ${index + 1} 位的关卡，不含 SSReopen`,
+  value, label: value, description: `当前活动的${['最后一', '倒数第二', '倒数第三'][index]}关，不含 SSReopen`,
 }))
 
 export function isLatestStage(stage: string) {
   return latestStages.includes(stage)
 }
 
-/** The code 活动倒一, 倒二 or 倒三 stands for: the catalog's own order counts, not the stage number, and SSReopen-* is skipped. */
+/**
+ * Activity codes with the last stage of each activity first. The catalog lists most activities that way, so its order is kept;
+ * an activity whose stage numbers only rise (TD-6, TD-7, TD-8) is reversed.
+ */
+function lastStageFirst(codes: readonly string[]) {
+  const groups = Map.groupBy(codes, code => code.replace(/-?\d+$/u, ''))
+  return [...groups.values()].flatMap(group => {
+    const numbers = group.map(code => Number(/\d+$/u.exec(code)?.[0]))
+    const rising = group.length > 1 && numbers.every((number, index) => !index || number > numbers[index - 1]!)
+    return rising ? group.toReversed() : group
+  })
+}
+
+/** The code 活动倒一, 倒二 or 倒三 stands for. SSReopen-* is skipped. */
 function latestStage(stage: string, activities?: ReadonlyMap<string, boolean>): { stage: string } | { reason: string } {
   if (!activities) return { reason: '无法读取活动关卡，不能确定是哪一关' }
-  const codes = [...activities].filter(([code, open]) => open && !code.startsWith('SSReopen-')).map(([code]) => code)
+  const codes = lastStageFirst([...activities].filter(([code, open]) => open && !code.startsWith('SSReopen-')).map(([code]) => code))
   const code = codes[latestStages.indexOf(stage)]
   return code ? { stage: code } : { reason: codes.length ? `当前活动只有 ${codes.length} 个关卡` : '当前没有开放的活动' }
 }
