@@ -21,6 +21,25 @@ export const regularStageOptions: FieldOption[] = regularStages.map(({ value, na
   ...name ? { description: days ? `${days}开放` : '每日开放' } : {},
 }))
 
+// Stage values resolved when a run starts. They are never sent to MAA, and read as they are in tags and logs.
+const latestStages = ['活动倒一', '活动倒二', '活动倒三']
+
+export const latestStageOptions = latestStages.map((value, index) => ({
+  value, label: value, description: `当前活动排在第 ${index + 1} 位的关卡，不含 SSReopen`,
+}))
+
+export function isLatestStage(stage: string) {
+  return latestStages.includes(stage)
+}
+
+/** The code 活动倒一, 倒二 or 倒三 stands for: the catalog's own order counts, not the stage number, and SSReopen-* is skipped. */
+function latestStage(stage: string, activities?: ReadonlyMap<string, boolean>): { stage: string } | { reason: string } {
+  if (!activities) return { reason: '无法读取活动关卡，不能确定是哪一关' }
+  const codes = [...activities].filter(([code, open]) => open && !code.startsWith('SSReopen-')).map(([code]) => code)
+  const code = codes[latestStages.indexOf(stage)]
+  return code ? { stage: code } : { reason: codes.length ? `当前活动只有 ${codes.length} 个关卡` : '当前没有开放的活动' }
+}
+
 export function weekdayName(weekday: number) {
   return `周${weekdayNames[weekday]}`
 }
@@ -34,16 +53,22 @@ function delisted(stage: string, activities?: ReadonlyMap<string, boolean>) {
   return !!prefix && !!activities && ![...activities.keys()].some(code => code.startsWith(prefix))
 }
 
-/** Whether `stage` can be fought on `weekday`; `activities` maps activity stage codes to whether they are open now. */
-export function stageOpen(stage: string, weekday: number, activities?: ReadonlyMap<string, boolean>): { open: boolean; reason?: string } {
+/**
+ * Whether `selected` can be fought on `weekday`, and the stage code it stands for; `activities` maps activity stage codes to
+ * whether they are open now, in the catalog's order.
+ */
+export function stageOpen(selected: string, weekday: number, activities?: ReadonlyMap<string, boolean>): { open: true; stage: string } | { open: false; reason: string } {
+  const latest = isLatestStage(selected) ? latestStage(selected, activities) : undefined
+  if (latest && 'reason' in latest) return { open: false, reason: latest.reason }
+  const stage = latest?.stage ?? selected
   const regular = regularStages.find(item => item.value === stage)
   if (regular) {
-    if (!regular.days || regular.days.includes(weekdayNames[weekday]!)) return { open: true }
+    if (!regular.days || regular.days.includes(weekdayNames[weekday]!)) return { open: true, stage }
     return { open: false, reason: `${weekdayName(weekday)}未开放（${regular.days}开放）` }
   }
   if (activities?.get(stage) === false) return { open: false, reason: '活动当前未开放' }
   // Open activity stages, and codes MASC does not know, are left to MAA.
-  return { open: true }
+  return { open: true, stage }
 }
 
 export type StageCandidate = { label: string; stage: string }
@@ -59,11 +84,13 @@ export function chooseStage(candidates: readonly StageCandidate[], weekday: numb
   const skipped: string[] = []
   let doubtful: StageChoice | undefined
   for (const candidate of candidates) {
-    const { open, reason } = stageOpen(candidate.stage, weekday, activities)
-    const gone = open && delisted(candidate.stage, activities)
-    if (open && !gone) return { stage: candidate.stage, chosen: candidate, skipped }
-    if (gone) doubtful ??= { stage: candidate.stage, chosen: candidate, skipped: [...skipped] }
-    skipped.push(`${candidate.label}「${candidate.stage}」${gone ? '已不在活动关卡列表中' : reason}`)
+    const result = stageOpen(candidate.stage, weekday, activities)
+    if (result.open) {
+      const choice: StageChoice = { stage: result.stage, chosen: candidate, skipped: [...skipped] }
+      if (!delisted(result.stage, activities)) return choice
+      doubtful ??= choice
+    }
+    skipped.push(`${candidate.label}「${candidate.stage}」${result.open ? '已不在活动关卡列表中' : result.reason}`)
   }
   if (doubtful) return doubtful
   return { stage: candidates.length ? null : undefined, skipped }

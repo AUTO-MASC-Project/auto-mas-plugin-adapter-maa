@@ -3,7 +3,7 @@ import { gameDay, serverClock, type GameClock, type GameDay } from '@auto-mas/pl
 import { anchorFromOrdinal, type PlanBody, type PlanSlot } from '@auto-mas/plugin-sdk/server/plans'
 import { overlay } from '@auto-mas/plugin-sdk/server/adapters'
 import type { Input } from '@auto-mas/plugin-sdk/server/ui'
-import type { StageCandidate } from './maa-stages.ts'
+import { latestStageOptions, type StageCandidate } from './maa-stages.ts'
 
 type Value = boolean | number | string
 type Field = {
@@ -83,15 +83,15 @@ const seriesOptions = [{ label: 'AUTO', value: 0 }, ...[1, 2, 3, 4, 5, 6].map(va
 /** Declarative account fields of the Fight task; all of them can be planned per day (docs/contracts/plans.md). */
 export function maaFightFields(section: string): FormField[] {
   return [
-    { key: 'fightStage', label: '关卡', ...stageSource(), section, options: [{ label: '当前或上次关卡（图形版或任务文件模式沿用 MAA）', value: '' }],
-      hint: '可选择列表中的关卡，或直接输入关卡码。今天未开放或活动已结束时依次改用备选关卡。' },
-    ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }] })),
+    { key: 'fightStage', label: '关卡', ...stageSource(), section, options: [{ label: '当前或上次关卡（图形版或任务文件模式沿用 MAA）', value: '' }, ...latestStageOptions],
+      hint: '可选择列表中的关卡，或直接输入关卡码。「活动倒一」等在运行时按当前活动的关卡顺序选择。今天未开放或活动已结束时依次改用备选关卡。' },
+    ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }, ...latestStageOptions] })),
     // Override fields: empty keeps the MAA configuration or task file the run uses as its template; MASC's own tasks use 0 and 1.
     { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, inherit: '沿用 MAA',
       hint: '填写的项优先，留空的项沿用 MAA；由 MASC 生成任务时留空不使用理智药。' },
     { key: 'fightSeries', label: '连战次数', kind: 'select', options: seriesOptions, section, plannable: true, inherit: '沿用 MAA',
       hint: '填写的项优先，留空的项沿用 MAA；由 MASC 生成任务时留空为 1 次。' },
-    { key: 'fightRemainStage', label: '剩余理智关卡', ...stageSource(), section, options: [{ label: '不使用（图形版或任务文件模式沿用 MAA）', value: '' }],
+    { key: 'fightRemainStage', label: '剩余理智关卡', ...stageSource(), section, options: [{ label: '不使用（图形版或任务文件模式沿用 MAA）', value: '' }, ...latestStageOptions],
       hint: '日常作战结束后，用剩余理智再刷一次这个关卡。' },
     { key: 'fightAnnihilation', label: '剿灭作战', kind: 'select', options: annihilationOptions, section, plannable: true, inherit: '沿用 MAA',
       hint: '先于日常作战执行，本周剿灭奖励领满后 MAA 自动结束。留空沿用 MAA；由 MASC 生成任务时留空不打剿灭。' },

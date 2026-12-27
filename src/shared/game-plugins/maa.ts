@@ -22,7 +22,7 @@ import {
   maaTemplateClient, migrateLegacyMaaAccount, normalizeManagedMaaSettings, readMaaFight, staticMaaFight, type MaaFight,
   type TaskRow,
 } from './maa-managed-tasks.ts'
-import { activityGroup, chooseStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
+import { activityGroup, chooseStage, isLatestStage, isRegularStage, regularStageOptions, stageOpen, weekdayName } from './maa-stages.ts'
 import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
 
 import { isNativeInstallation, maaCliKind, maaGuiKind, maaGuiProgram, nativeAccountConfig, nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
@@ -315,6 +315,8 @@ export async function maaTaskSettings(files: PluginFiles, script: Script, select
   return { tasks: describeManagedMaaTasks(base), ...named ? { template: base ? 'file' : 'unreadable' } : {} }
 }
 
+const stageName = (selected: string, stage: string) => selected === stage ? `「${stage}」` : `「${selected}」（${stage}）`
+
 /** Reads the MAA stage catalog of a server: the `maa.stages` option source. */
 export type StageCatalog = (server: string) => Promise<OptionResult | undefined>
 
@@ -330,19 +332,22 @@ async function todayFight(script: Script, stages: StageCatalog | undefined, log:
   const day = script.day ?? gameDay(maaGameClock(account))
   const activities = checked.every(isRegularStage) ? undefined
     : activityAvailability(await stages?.(maaClientType(account)).catch(() => undefined))
-  if (!activities && !checked.every(isRegularStage)) log('无法读取活动关卡的开放时间，活动关卡按开放处理')
+  if (!activities && !checked.every(stage => isRegularStage(stage) || isLatestStage(stage))) log('无法读取活动关卡的开放时间，活动关卡按开放处理')
   const result: MaaFight = { ...fight }
   if (candidates.length) {
     const choice = chooseStage(candidates, day.weekday, activities)
     result.stage = choice.stage
     const skipped = choice.skipped.length ? `（${choice.skipped.join('；')}）` : ''
-    log(choice.chosen ? `理智作战：${weekdayName(day.weekday)}使用${choice.chosen.label}「${choice.chosen.stage}」${skipped}`
+    log(choice.chosen ? `理智作战：${weekdayName(day.weekday)}使用${choice.chosen.label}${stageName(choice.chosen.stage, choice.stage!)}${skipped}`
       : `理智作战：今天（${weekdayName(day.weekday)}）没有开放的关卡，跳过日常作战${skipped}`)
   }
   if (fight.remainStage) {
-    const { open, reason } = stageOpen(fight.remainStage, day.weekday, activities)
-    if (!open) {
-      log(`剩余理智关卡「${fight.remainStage}」${reason}，本次不使用`)
+    const remain = stageOpen(fight.remainStage, day.weekday, activities)
+    if (remain.open) {
+      result.remainStage = remain.stage
+      if (remain.stage !== fight.remainStage) log(`剩余理智关卡${stageName(fight.remainStage, remain.stage)}`)
+    } else {
+      log(`剩余理智关卡「${fight.remainStage}」${remain.reason}，本次不使用`)
       delete result.remainStage
     }
   }
