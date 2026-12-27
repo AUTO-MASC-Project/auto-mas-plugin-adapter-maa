@@ -25,7 +25,7 @@ export const regularStageOptions: FieldOption[] = regularStages.map(({ value, na
 const latestStages = ['活动倒一', '活动倒二', '活动倒三']
 
 export const latestStageOptions = latestStages.map((value, index) => ({
-  value, label: value, description: `当前活动的${['最后一', '倒数第二', '倒数第三'][index]}关，不含 SSReopen`,
+  value, label: value, description: `当前活动的${['最后一', '倒数第二', '倒数第三'][index]}关，不含 SSReopen、EX、S 关和 10 及以上的关卡`,
 }))
 
 export function isLatestStage(stage: string) {
@@ -33,24 +33,24 @@ export function isLatestStage(stage: string) {
 }
 
 /**
- * Activity codes with the last stage of each activity first. The catalog lists most activities that way, so its order is kept;
- * an activity whose stage numbers only rise (TD-6, TD-7, TD-8) is reversed.
+ * The stages 活动倒一 to 倒三 choose from: codes of letters and one digit (UR-8), the highest number of each activity first.
+ * That leaves out SSReopen-UR, EX and S stages, and stages from 10 on, which are rarely farmed. Activities keep the catalog's order.
  */
 function lastStageFirst(codes: readonly string[]) {
-  const groups = Map.groupBy(codes, code => code.replace(/-?\d+$/u, ''))
-  return [...groups.values()].flatMap(group => {
-    const numbers = group.map(code => Number(/\d+$/u.exec(code)?.[0]))
-    const rising = group.length > 1 && numbers.every((number, index) => !index || number > numbers[index - 1]!)
-    return rising ? group.toReversed() : group
+  const stages = codes.flatMap(code => {
+    const [, activity, number] = /^([A-Z]+)-(\d)$/iu.exec(code) ?? []
+    return activity ? [{ code, activity, number: Number(number) }] : []
   })
+  return [...Map.groupBy(stages, stage => stage.activity).values()]
+    .flatMap(group => group.toSorted((left, right) => right.number - left.number).map(stage => stage.code))
 }
 
-/** The code 活动倒一, 倒二 or 倒三 stands for. SSReopen-* is skipped. */
+/** The code 活动倒一, 倒二 or 倒三 stands for. */
 function latestStage(stage: string, activities?: ReadonlyMap<string, boolean>): { stage: string } | { reason: string } {
   if (!activities) return { reason: '无法读取活动关卡，不能确定是哪一关' }
-  const codes = lastStageFirst([...activities].filter(([code, open]) => open && !code.startsWith('SSReopen-')).map(([code]) => code))
+  const codes = lastStageFirst([...activities].filter(([, open]) => open).map(([code]) => code))
   const code = codes[latestStages.indexOf(stage)]
-  return code ? { stage: code } : { reason: codes.length ? `当前活动只有 ${codes.length} 个关卡` : '当前没有开放的活动' }
+  return code ? { stage: code } : { reason: codes.length ? `当前活动只有 ${codes.length} 个可选关卡` : '当前没有可选的活动关卡' }
 }
 
 export function weekdayName(weekday: number) {
