@@ -20,7 +20,7 @@ type Field = {
 type FieldSpec = Field & { legacyValue?: Value }
 export type TaskKey = 'StartUp' | 'Fight' | 'Infrast' | 'Recruit' | 'Mall' | 'Award'
 type Settings = Partial<Record<TaskKey, Record<string, Value>>>
-/** Saved task overrides, by task and MASC parameter name. */
+/** Saved task overrides, by task and MASzuran parameter name. */
 export type MaaTaskSettings = Settings
 type TaskSpec = { key: TaskKey; label: string; fields: FieldSpec[] }
 export type TaskRow = { key: TaskKey; label: string; fields: Field[]; note?: string }
@@ -86,15 +86,15 @@ export function maaFightFields(section: string): FormField[] {
     { key: 'fightStage', label: '关卡', ...stageSource(), section, options: [{ label: '当前或上次关卡（图形版或任务文件模式沿用 MAA）', value: '' }, ...latestStageOptions],
       hint: '可选择列表中的关卡，或直接输入关卡码。「活动倒一」等在运行时按当前活动的关卡顺序选择。今天未开放或活动已结束时依次改用备选关卡。' },
     ...stageKeys.slice(1).map(([key, label]): FormField => ({ key, label, ...stageSource(), section, options: [{ label: '不使用', value: '' }, ...latestStageOptions] })),
-    // Override fields: empty keeps the MAA configuration or task file the run uses as its template; MASC's own tasks use 0 and 1.
+    // Override fields: empty keeps the MAA configuration or task file the run uses as its template; MASzuran's own tasks use 0 and 1.
     { key: 'fightMedicine', label: '理智药上限', kind: 'number', min: 0, max: 9999, section, plannable: true, inherit: '沿用 MAA',
-      hint: '填写的项优先，留空的项沿用 MAA；由 MASC 生成任务时留空不使用理智药。' },
+      hint: '填写的项优先，留空的项沿用 MAA；由 MASzuran 生成任务时留空不使用理智药。' },
     { key: 'fightSeries', label: '连战次数', kind: 'select', options: seriesOptions, section, plannable: true, inherit: '沿用 MAA',
-      hint: '填写的项优先，留空的项沿用 MAA；由 MASC 生成任务时留空为 1 次。' },
+      hint: '填写的项优先，留空的项沿用 MAA；由 MASzuran 生成任务时留空为 1 次。' },
     { key: 'fightRemainStage', label: '剩余理智关卡', ...stageSource(), section, options: [{ label: '不使用（图形版或任务文件模式沿用 MAA）', value: '' }, ...latestStageOptions],
       hint: '日常作战结束后，用剩余理智再刷一次这个关卡。' },
     { key: 'fightAnnihilation', label: '剿灭作战', kind: 'select', options: annihilationOptions, section, plannable: true, inherit: '沿用 MAA',
-      hint: '先于日常作战执行，本周剿灭奖励领满后 MAA 自动结束。留空沿用 MAA；由 MASC 生成任务时留空不打剿灭。' },
+      hint: '先于日常作战执行，本周剿灭奖励领满后 MAA 自动结束。留空沿用 MAA；由 MASzuran 生成任务时留空不打剿灭。' },
   ]
 }
 
@@ -355,7 +355,7 @@ export function migrateLegacyMaaAccount(raw: unknown): Input {
     }
     const stageMode = stage.StageMode ?? info.StageMode ?? info.PlanMode ?? info.SanityMode
     const fixed = stageMode === undefined || stageMode === 'Fixed'
-    // A plan table converts into a MASC plan the host binds to the account (plans.fromLegacy).
+    // A plan table converts into a MASzuran plan the host binds to the account (plans.fromLegacy).
     if (fixed) {
       Object.assign(values, legacyFight({ ...info, ...stage }))
     } else {
@@ -383,7 +383,7 @@ function legacySlot(group: unknown): PlanSlot {
   return Object.keys(account).length ? { account } : {}
 }
 
-/** An original MaaPlanConfig (ALL / Weekly / Rotate) as a MASC plan; `day` places today's rotation day as the original did. */
+/** An original MaaPlanConfig (ALL / Weekly / Rotate) as a MASzuran plan; `day` places today's rotation day as the original did. */
 export function maaPlanFromLegacy(config: Input, day: GameDay = gameDay(clocks.Official!)): PlanBody | undefined {
   const info = object(config.Info) ?? {}
   const name = typeof info.Name === 'string' && info.Name.trim() ? info.Name.trim() : undefined
@@ -467,7 +467,7 @@ function templateRows(base: Input): TaskRow[] {
   })
 }
 
-/** The rows of the task form: the template's own values, or the defaults of the tasks MASC generates. Saved overrides are drawn over them. */
+/** The rows of the task form: the template's own values, or the defaults of the tasks MASzuran generates. Saved overrides are drawn over them. */
 export function describeManagedMaaTasks(base?: Input): TaskRow[] {
   if (base) return templateRows(base)
   return taskSpecs.map(spec => ({
@@ -534,7 +534,7 @@ function writeTask(task: Input, changes: Input) {
 }
 
 /**
- * The maa-cli task document of an account. Without `base` MASC builds the tasks; with `base`, a task file read for this
+ * The maa-cli task document of an account. Without `base` MASzuran builds the tasks; with `base`, a task file read for this
  * run, the file is the template and the saved settings and Fight fields override it key by key (docs/contracts/isolation.md
  * §7). `fight` holds the Fight account fields (after plans apply and the open stage was chosen); `log` receives notes about
  * settings that do not apply.
