@@ -80,7 +80,7 @@ export function stageOpen(selected: string, weekday: number, activities?: Readon
     return { open: false, reason: `${weekdayName(weekday)}未开放（${regular.days}开放）` }
   }
   if (activities?.get(stage) === false) return { open: false, reason: '活动当前未开放' }
-  // Open activity stages, and codes MASzuran does not know, are left to MAA.
+  // Open activity stages, and codes MASuzuran does not know, are left to MAA.
   return { open: true, stage }
 }
 

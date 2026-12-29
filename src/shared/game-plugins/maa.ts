@@ -386,7 +386,7 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
     }
   }
   const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, reader) : undefined
-  if (legacyName && !legacyTask) log?.(`找不到 MAA 任务文件「${legacyName}」，本次按 MASzuran 的任务设置运行`)
+  if (legacyName && !legacyTask) log?.(`找不到 MAA 任务文件「${legacyName}」，本次按 MASuzuran 的任务设置运行`)
   const configured = fight ?? staticMaaFight(readMaaFight(account))
   // The task file is the template; the account's task settings and Fight fields override it key by key.
   const task = compileManagedMaaTasks(settings, legacyTask, configured, log)

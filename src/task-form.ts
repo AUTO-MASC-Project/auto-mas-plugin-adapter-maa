@@ -2,7 +2,7 @@ import type { Field } from '@auto-mas/plugin-sdk/server/fields'
 import type { FieldForm, FormAction, FormBlock } from '@auto-mas/plugin-sdk/server/field-forms'
 import type { TaskRow } from './shared/game-plugins/maa-managed-tasks.ts'
 
-/** What the rows show: MAA's own configuration, the account's maa-cli task file, or the defaults of tasks MASzuran generates. */
+/** What the rows show: MAA's own configuration, the account's maa-cli task file, or the defaults of tasks MASuzuran generates. */
 type Template = 'native' | 'file' | 'unreadable' | undefined
 /** The native MAA window of an account, for callers who may open it. */
 export type NativeWindow = { configured: boolean; backups: readonly { id: string; createdAt: number }[] }

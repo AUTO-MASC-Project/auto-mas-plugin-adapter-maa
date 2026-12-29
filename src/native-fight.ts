@@ -12,7 +12,7 @@ import {
 export type NativeOverrides = { fight: MaaFight; tasks: MaaTaskSettings }
 
 type Value = boolean | number | string
-/** How one MASzuran task parameter maps onto MAA's WPF task object (MaaWpfGui Configuration/Single/MaaTask). */
+/** How one MASuzuran task parameter maps onto MAA's WPF task object (MaaWpfGui Configuration/Single/MaaTask). */
 type NativeKey = {
   read(task: Input): unknown
   /** Writes the value; returns why it could not, e.g. the MAA version has no such option. */
@@ -112,7 +112,7 @@ function nativeFightNote(tasks: readonly Input[]): string | undefined {
 export type NativeStartUp = { client?: string }
 
 /**
- * Task rows of native mode: every MASzuran field of each kind of task in MAA's queue, showing the value MAA has saved (the
+ * Task rows of native mode: every MASuzuran field of each kind of task in MAA's queue, showing the value MAA has saved (the
  * template). Kinds MAA's queue lacks have nothing to override and are left out; StartUp lives in MAA's settings.
  */
 export function describeNativeTasks(queue: readonly unknown[], startUp: NativeStartUp): TaskRow[] {
