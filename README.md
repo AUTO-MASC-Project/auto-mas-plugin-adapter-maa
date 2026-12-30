@@ -15,6 +15,6 @@
 
 CLI 模式仍在账号页面编辑任务。账号指定了 maa-cli 任务文件（`tasks/<名称>`）时，每次运行现读该文件作为模板，账号的任务设置和理智作战设置逐项覆盖其中的同类任务（含多条同类任务和变体中的同名参数），剩余理智和剿灭作战照常插入。临时任务 JSON 写入 `plugin-data/maa/work` 下的独占目录，运行结束后清理。CLI 状态和缓存保存在 `plugin-data/maa/cli`，每个显式指定的 MaaCore 资源目录有独立的状态和缓存。既有 CLI 配置、任务文件、设备配置和 MaaCore 资源继续从所选位置读取，旧日志和缓存保留在原目录。
 
-在本仓运行 `corepack yarn install --immutable`、`corepack yarn typecheck` 和 `corepack yarn build`。将本仓作为 `maa` 的官方开发工作区登记到 MASuzuran，即可在「插件配置 → 加载插件」中使用。前端资源变更后重新构建。
+在本仓运行 `corepack yarn install --immutable`、`corepack yarn typecheck` 和 `corepack yarn build`。将本仓作为 `maa` 的官方开发工作区登记到 MASuzuran，即可在「插件管理 → 加载插件」中使用。前端资源变更后重新构建。
 
 源码取自 [AUTO-MAS-Cordis-Adapters](https://github.com/AUTO-MASC-Project/AUTO-MAS-Cordis-Adapters/tree/f85836f08bb0fd2a69c502cb8d2a79bb1906f464/plugins/maa)，本仓独立维护。
