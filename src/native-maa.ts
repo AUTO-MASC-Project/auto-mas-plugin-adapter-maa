@@ -12,6 +12,7 @@ import { isSixStarLine, maaFailureReason } from './maa-log.ts'
 import { nativeTaskQueue, type NativeOverrides, type NativeStartUp } from './native-fight.ts'
 import { knownClientType, managedMaaTaskField } from './shared/game-plugins/maa-managed-tasks.ts'
 import { assertWindowsProgramIdle, closeRunningPrograms, runObservedProcess } from '@auto-mas/plugin-sdk/server/native-program'
+import { runLogger } from '@auto-mas/plugin-sdk/server/logging'
 
 /** The ADB serial of the emulator target the host prepared; other targets leave the connection to the MAA profile. */
 export function targetSerial(target: RunTarget | undefined) {
@@ -264,8 +265,10 @@ export async function validateNative(profileRoot: NativeProfileRoot, script: Scr
 }
 
 export async function runNative(profileRoot: NativeProfileRoot, script: Script, options: RunOptions, overrides?: NativeOverrides) {
+  const logger = runLogger(options)
   const { command, root, editor } = await validateNative(profileRoot, script)
-  await closeRunningPrograms([join(editor, 'MAA.exe')], { signal: options.signal, log: options.log, executionTarget: script.executionTarget })
+  await closeRunningPrograms([join(editor, 'MAA.exe')], { signal: options.signal, logger, executionTarget: script.executionTarget })
+  if (await exists(join(root, 'saved-config'))) logger.warn('上次运行没有正常收尾，先还原此账号的 MAA 配置')
   await restoreEditorConfig(root, editor)
   await refreshEditor(command, root, editor)
   const config = join(editor, 'config')
@@ -273,7 +276,8 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
   let mounted = false
   try {
     await copyTree(config, join(temp, 'config'))
-    await configureWindow(temp, script, targetSerial(options.target), overrides, options.log)
+    await configureWindow(temp, script, targetSerial(options.target), overrides, logger.warn)
+    logger.debug(`使用图形版 MAA${script.installation?.version ? ` ${script.installation.version}` : ''}，本次配置已写入账号工作副本`)
     options.signal.throwIfAborted()
     await rename(config, join(root, 'saved-config'))
     mounted = true
@@ -309,7 +313,7 @@ export async function runNative(profileRoot: NativeProfileRoot, script: Script, 
             throw error
           }
           if (!completed) throw new Error(`MAA 已退出，但原生日志未确认任务全部完成${reason ? `（${reason}）` : ''}`)
-          options.log('原生 MAA 任务已全部完成')
+          logger.debug('原生 MAA 任务已全部完成')
         },
       })
   } finally {

@@ -27,6 +27,7 @@ import { gameDay } from '@auto-mas/plugin-sdk/server/game-clock'
 
 import { isNativeInstallation, maaCliKind, maaGuiKind, maaGuiProgram, nativeAccountConfig, nativeProgram, runNative, targetSerial, validateNative } from '../../native-maa.ts'
 import type { InstallationSnapshot } from '@auto-mas/plugin-sdk/server/environment'
+import { errorText, runLogger, type RunLogger } from '@auto-mas/plugin-sdk/server/logging'
 
 const fileExtensions = ['.json', '.toml', '.yaml', '.yml']
 const executableNames = ['maa', 'maa.exe', 'maa-cli', 'maa-cli.exe']
@@ -324,37 +325,37 @@ export type StageCatalog = (server: string) => Promise<OptionResult | undefined>
  * Today's Fight values: the first of the stage and its alternates open on the run's game day, as the original's StagePlan
  * (docs/contracts/plans.md §3.2). Open days come from `maa.stages`; codes it does not know are left to MAA.
  */
-async function todayFight(script: Script, stages: StageCatalog | undefined, log: (line: string) => void): Promise<MaaFight> {
+async function todayFight(script: Script, stages: StageCatalog | undefined, logger: RunLogger): Promise<MaaFight> {
   const account = record(script.accountConfig) ?? {}
   const { candidates, ...fight } = readMaaFight(account)
   const checked = [...candidates.map(candidate => candidate.stage), ...fight.remainStage ? [fight.remainStage] : []]
   if (!checked.length) return fight
   const day = script.day ?? gameDay(maaGameClock(account))
   const activities = checked.every(isRegularStage) ? undefined
-    : activityAvailability(await stages?.(maaClientType(account)).catch(() => undefined))
-  if (!activities && !checked.every(stage => isRegularStage(stage) || isLatestStage(stage))) log('无法读取活动关卡的开放时间，活动关卡按开放处理')
+    : activityAvailability(await stages?.(maaClientType(account)).catch(error => { logger.debug(`读取活动关卡失败：${errorText(error)}`); return undefined }))
+  if (!activities && !checked.every(stage => isRegularStage(stage) || isLatestStage(stage))) logger.warn('无法读取活动关卡的开放时间，活动关卡按开放处理')
   const result: MaaFight = { ...fight }
   if (candidates.length) {
     const choice = chooseStage(candidates, day.weekday, activities)
     result.stage = choice.stage
     const skipped = choice.skipped.length ? `（${choice.skipped.join('；')}）` : ''
-    log(choice.chosen ? `理智作战：${weekdayName(day.weekday)}使用${choice.chosen.label}${stageName(choice.chosen.stage, choice.stage!)}${skipped}`
+    logger[choice.chosen ? 'info' : 'warn'](choice.chosen ? `理智作战：${weekdayName(day.weekday)}使用${choice.chosen.label}${stageName(choice.chosen.stage, choice.stage!)}${skipped}`
       : `理智作战：今天（${weekdayName(day.weekday)}）没有开放的关卡，跳过日常作战${skipped}`)
   }
   if (fight.remainStage) {
     const remain = stageOpen(fight.remainStage, day.weekday, activities)
     if (remain.open) {
       result.remainStage = remain.stage
-      if (remain.stage !== fight.remainStage) log(`剩余理智关卡${stageName(fight.remainStage, remain.stage)}`)
+      if (remain.stage !== fight.remainStage) logger.info(`剩余理智关卡${stageName(fight.remainStage, remain.stage)}`)
     } else {
-      log(`剩余理智关卡「${fight.remainStage}」${remain.reason}，本次不使用`)
+      logger.warn(`剩余理智关卡「${fight.remainStage}」${remain.reason}，本次不使用`)
       delete result.remainStage
     }
   }
   return result
 }
 
-async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal, address?: string, fight?: MaaFight, log?: (line: string) => void) {
+async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortSignal, address?: string, fight?: MaaFight, logger?: RunLogger) {
   signal?.throwIfAborted()
   const account = record(script.accountConfig) ?? {}
   const config = record(script.adapterConfig) ?? {}
@@ -386,10 +387,10 @@ async function resolveMaaRun(files: PluginFiles, script: Script, signal?: AbortS
     }
   }
   const legacyTask = root && legacyName ? await readLegacyTask(root, legacyName, reader) : undefined
-  if (legacyName && !legacyTask) log?.(`找不到 MAA 任务文件「${legacyName}」，本次按 MASuzuran 的任务设置运行`)
+  if (legacyName && !legacyTask) logger?.warn(`找不到 MAA 任务文件「${legacyName}」，本次按 MASuzuran 的任务设置运行`)
   const configured = fight ?? staticMaaFight(readMaaFight(account))
   // The task file is the template; the account's task settings and Fight fields override it key by key.
-  const task = compileManagedMaaTasks(settings, legacyTask, configured, log)
+  const task = compileManagedMaaTasks(settings, legacyTask, configured, logger?.warn)
   const loginAccount = optionalText(script, 'loginAccount')
   return { command, args: launch.args, cwd, env, loginAccount, task: loginAccount ? withLoginSelector(task, loginAccount) : task }
 }
@@ -400,17 +401,20 @@ async function validateMaaRun(files: PluginFiles, profileRoot: NativeProfileRoot
 }
 
 async function runMaa(files: PluginFiles, profileRoot: NativeProfileRoot, stages: StageCatalog | undefined, script: Script, options: RunOptions) {
+  const logger = runLogger(options)
   if (isNativeInstallation(script.installation)) {
     const saved = record(script.accountConfig) ?? {}
     const native = script.accountId ? await nativeAccountConfig(profileRoot, script.id, script.accountId) : undefined
     const account: Input = { ...saved, ...native?.client ? { maaClient: native.client } : {} }
     // The host counted the day by the server known when the account was saved.
     const day = maaClientType(account) === maaClientType(saved) ? script.day : undefined
-    const fight = await todayFight({ ...script, accountConfig: account, day }, stages, options.log)
+    const fight = await todayFight({ ...script, accountConfig: account, day }, stages, logger)
     return runNative(profileRoot, script, options, { fight, tasks: maaTaskOverrides(saved.taskSettings) })
   }
-  const fight = await todayFight(script, stages, options.log)
-  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target), fight, options.log)
+  const fight = await todayFight(script, stages, logger)
+  const { loginAccount, task, ...run } = await resolveMaaRun(files, script, options.signal, targetSerial(options.target), fight, logger)
+  const types = (Array.isArray(task.tasks) ? task.tasks : []).map(item => record(item)?.type).filter(type => typeof type === 'string')
+  logger.debug(`使用 maa-cli${script.installation?.version ? ` ${script.installation.version}` : ''}，任务：${types.join('、') || '无'}`)
   // maa-cli emits task progress at Info, above its default Warn filter.
   const directories = await cliDirectories(files, run.env?.MAA_DATA_DIR)
   const launch = { ...script, ...run, env: { ...script.env, ...run.env, ...directories, MAA_LOG: 'info' } }

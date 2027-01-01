@@ -83,6 +83,7 @@ export default function createFeature(runtime: FeatureRuntime) {
         const release = runner.claimInstallation(dirname(command))
         try {
           await openNativeAccount(profileRoot, script, account.id, input.seed, release, isCurrent)
+          scope.logger('maa').info('已在本机打开账号「%s」的 MAA 编辑窗口', account.name)
           return { message: '已在后端主机打开 MAA，设置完成后请退出窗口。' }
         }
         catch (error) { release(); throw error }
@@ -94,6 +95,7 @@ export default function createFeature(runtime: FeatureRuntime) {
         const release = runner.claimInstallation(dirname(command))
         try {
           await restoreNativeAccount(profileRoot, script, account.id, input.backupId, isCurrent)
+          scope.logger('maa').info('已恢复账号「%s」的 MAA 模板', account.name)
           return { message: '已恢复 MAA 模板。' }
         } finally { release() }
       } })

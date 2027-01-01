@@ -9,6 +9,7 @@ import type { PluginFiles } from '@auto-mas/plugin-sdk/server/files'
 import { cliDirectories, commandPath } from './shared/game-plugins/maa.ts'
 import { maaGuiProgram, nativeProgram } from './native-maa.ts'
 import { assertWindowsProgramIdle } from '@auto-mas/plugin-sdk/server/native-program'
+import { runLogger } from '@auto-mas/plugin-sdk/server/logging'
 
 /**
  * MAA 的两类脚本程序。图形版在运行前从 Mirror酱或 GitHub 更新，应关闭 MAA 自己的自动更新，避免两边同时写入；
@@ -113,10 +114,11 @@ export function maaCliProvider(files: PluginFiles): InstallationProvider {
           throw error
         }
         await rm(backup, { force: true }).catch(() => {})
-        context.log(`已替换 ${basename(target)}`)
+        runLogger(context).info(`已替换 ${basename(target)}`)
       },
       async afterUpdate(installation, context) {
-        context.log('正在更新 MaaCore 和资源')
+        const logger = runLogger(context)
+        logger.info('正在更新 MaaCore 和资源')
         const command = await commandPath(installation.path)
         const work = await files.work()
         try {
@@ -125,7 +127,7 @@ export function maaCliProvider(files: PluginFiles): InstallationProvider {
           await runProcess({ id: installation.id, name: installation.name, adapter: 'maa', command, cwd: dirname(command), env, args: ['update', '--batch'] },
             { signal: context.signal, log: line => context.log(`[maa update] ${line}`) })
         } finally { await rm(work, { recursive: true, force: true }) }
-        context.log('MaaCore 和资源更新检查完成')
+        logger.info('MaaCore 和资源更新检查完成')
       },
     }),
   }
